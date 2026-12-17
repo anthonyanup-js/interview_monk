@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "interview_monk",
+  "productName": "Interview Monk",
   "version": "0.1.0",
   "identifier": "com.ej-anthony_anup.interview_monk",
   "build": {
@@ -12,13 +12,33 @@
   "app": {
     "windows": [
       {
-        "title": "interview_monk",
-        "width": 800,
-        "height": 600
+        "label": "main",
+        "create": false,
+        "title": "Interview Monk",
+        "width": 760,
+        "height": 620,
+        "minWidth": 520,
+        "minHeight": 420,
+        "resizable": true,
+        "alwaysOnTop": true,
+        "center": true,
+        "visible": false,
+        "focus": true,
+        "transparent": true,
+        "decorations": false,
+        "shadow": false,
+        "skipTaskbar": true,
+        "incognito": true,
+        "browserAcceleratorKeys": false,
+        "zoomHotkeysEnabled": false,
+        "devtools": false,
+        "allowLinkPreview": false,
+        "generalAutofillEnabled": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost http://localhost:1420 http://127.0.0.1:1420 ws://localhost:1420 ws://127.0.0.1:1420; object-src 'none'; base-uri 'none'; frame-src 'none'"
     }
   },
   "bundle": {
