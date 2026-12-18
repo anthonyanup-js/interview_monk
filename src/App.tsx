@@ -62,7 +62,6 @@ function App() {
   const [alpha, setAlpha] = useState(0.96);
   const [shortcuts, setShortcuts] = useState<ShortcutInfo[]>([]);
   const [maximized, setMaximized] = useState(false);
-  const [alwaysOnTop, setAlwaysOnTop] = useState(true);
   const [collapsed, setCollapsed] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
   const [recordingAction, setRecordingAction] = useState<ShortcutAction | null>(null);
@@ -101,7 +100,6 @@ function App() {
   const applyWindowMode = useCallback(
     (mode: WindowModeInfo) => {
       setCollapsed(mode.collapsed);
-      setAlwaysOnTop(mode.alwaysOnTop);
       setMaximized(mode.maximized);
       if (mode.collapsed) {
         if (recordingRef.current !== null) {
@@ -202,13 +200,9 @@ function App() {
       }
       cleanups.push(unlistenResize);
 
-      const [maximizedNow, onTopNow] = await Promise.all([
-        appWindow.isMaximized().catch(() => false),
-        appWindow.isAlwaysOnTop().catch(() => true),
-      ]);
+      const maximizedNow = await appWindow.isMaximized().catch(() => false);
       if (!disposed) {
         setMaximized(maximizedNow);
-        setAlwaysOnTop(onTopNow);
       }
     };
 
@@ -480,8 +474,12 @@ function App() {
   }, [applyShortcuts]);
 
   const handleMinimize = useCallback(() => {
-    void appWindow.minimize().catch(() => {});
-  }, []);
+    void invoke<WindowModeInfo>("set_window_collapsed", { collapsed: true })
+      .then((mode) => {
+        applyWindowMode(mode);
+      })
+      .catch(() => {});
+  }, [applyWindowMode]);
 
   const handleToggleMaximize = useCallback(() => {
     void appWindow
@@ -490,14 +488,6 @@ function App() {
       .then((value) => setMaximized(value))
       .catch(() => {});
   }, []);
-
-  const handleToggleAlwaysOnTop = useCallback(() => {
-    const next = !alwaysOnTop;
-    void appWindow
-      .setAlwaysOnTop(next)
-      .then(() => setAlwaysOnTop(next))
-      .catch(() => {});
-  }, [alwaysOnTop]);
 
   const handleQuit = useCallback(() => {
     void invoke("quit_app").catch(() => {});
@@ -636,12 +626,10 @@ function App() {
         <Titlebar
           productName={displayName}
           panelOpen={panelOpen}
-          alwaysOnTop={alwaysOnTop}
           maximized={maximized}
           shortcutsButtonRef={shortcutsButtonRef}
           onTitlebarMouseDown={handleTitlebarMouseDown}
           onToggleShortcuts={handleToggleShortcuts}
-          onToggleAlwaysOnTop={handleToggleAlwaysOnTop}
           onMinimize={handleMinimize}
           onToggleMaximize={handleToggleMaximize}
           onQuit={handleQuit}

@@ -65,7 +65,8 @@ pub fn set_collapsed(app: &AppHandle, state: &AppState, collapsed: bool) -> Wind
     }
 
     if collapsed {
-        let saved_always_on_top = window.is_always_on_top().unwrap_or(true);
+        let _ = window.unminimize();
+        let _ = window.show();
         let saved_maximized = window.is_maximized().unwrap_or(false);
         if saved_maximized {
             let _ = window.unmaximize();
@@ -82,7 +83,6 @@ pub fn set_collapsed(app: &AppHandle, state: &AppState, collapsed: bool) -> Wind
             mode.saved_size = saved_size;
             mode.saved_position = saved_position;
             mode.saved_maximized = saved_maximized;
-            mode.saved_always_on_top = saved_always_on_top;
         }
 
         let _ = window.set_min_size(Some(LogicalSize::new(COLLAPSED_SIZE, COLLAPSED_SIZE)));
@@ -105,7 +105,7 @@ pub fn set_collapsed(app: &AppHandle, state: &AppState, collapsed: bool) -> Wind
         let _ = window.set_position(LogicalPosition::new(x, y));
         let _ = window.set_always_on_top(true);
     } else {
-        let (saved_size, saved_position, saved_maximized, saved_always_on_top) = {
+        let (saved_size, saved_position, saved_maximized) = {
             let mut mode = state
                 .window_mode
                 .lock()
@@ -114,7 +114,6 @@ pub fn set_collapsed(app: &AppHandle, state: &AppState, collapsed: bool) -> Wind
                 mode.saved_size.take(),
                 mode.saved_position.take(),
                 mode.saved_maximized,
-                mode.saved_always_on_top,
             )
         };
 
@@ -130,10 +129,12 @@ pub fn set_collapsed(app: &AppHandle, state: &AppState, collapsed: bool) -> Wind
         if let Some(position) = saved_position {
             let _ = window.set_position(position);
         }
+        let _ = window.unminimize();
+        let _ = window.show();
         if saved_maximized {
             let _ = window.maximize();
         }
-        let _ = window.set_always_on_top(saved_always_on_top);
+        let _ = window.set_always_on_top(true);
 
         {
             let mut mode = state

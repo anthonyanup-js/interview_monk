@@ -3,12 +3,10 @@ import type { MouseEvent, RefObject } from "react";
 interface TitlebarProps {
   productName: string;
   panelOpen: boolean;
-  alwaysOnTop: boolean;
   maximized: boolean;
   shortcutsButtonRef: RefObject<HTMLButtonElement | null>;
   onTitlebarMouseDown: (event: MouseEvent<HTMLElement>) => void;
   onToggleShortcuts: () => void;
-  onToggleAlwaysOnTop: () => void;
   onMinimize: () => void;
   onToggleMaximize: () => void;
   onQuit: () => void;
@@ -63,20 +61,6 @@ function RestoreIcon() {
   );
 }
 
-function PinIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
-      <path
-        d="M9.5 2.5l4 4-1.1.4-2.2 2.2.4 2.3-1.2 1.2-2.9-2.9-3.8 3.8 3.8-3.8-2.9-2.9 1.2-1.2 2.3.4 2.2-2.2z"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.2"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
 function CloseIcon() {
   return (
     <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
@@ -94,12 +78,10 @@ function CloseIcon() {
 export function Titlebar({
   productName,
   panelOpen,
-  alwaysOnTop,
   maximized,
   shortcutsButtonRef,
   onTitlebarMouseDown,
   onToggleShortcuts,
-  onToggleAlwaysOnTop,
   onMinimize,
   onToggleMaximize,
   onQuit,
@@ -124,19 +106,9 @@ export function Titlebar({
         </button>
         <button
           type="button"
-          className={`icon-button${alwaysOnTop ? " is-active" : ""}`}
-          aria-label="Always on top"
-          aria-pressed={alwaysOnTop}
-          title={alwaysOnTop ? "Disable always on top" : "Always on top"}
-          onClick={onToggleAlwaysOnTop}
-        >
-          <PinIcon />
-        </button>
-        <button
-          type="button"
           className="icon-button"
-          aria-label="Minimize window"
-          title="Minimize"
+          aria-label="Minimize to circle"
+          title="Minimize to circle"
           onClick={onMinimize}
         >
           <MinimizeIcon />

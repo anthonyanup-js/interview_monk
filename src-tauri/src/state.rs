@@ -22,7 +22,6 @@ pub struct WindowModeState {
     pub saved_size: Option<PhysicalSize<u32>>,
     pub saved_position: Option<PhysicalPosition<i32>>,
     pub saved_maximized: bool,
-    pub saved_always_on_top: bool,
 }
 
 impl Default for WindowModeState {
@@ -32,7 +31,6 @@ impl Default for WindowModeState {
             saved_size: None,
             saved_position: None,
             saved_maximized: false,
-            saved_always_on_top: true,
         }
     }
 }

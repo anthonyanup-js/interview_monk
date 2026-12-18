@@ -2,7 +2,7 @@
 
 Low-latency desktop interview assistant built with Tauri 2, Rust, React, and strict TypeScript.
 
-Phases 1–3 are implemented: the desktop shell, local username profiles with OS credential storage, and OpenRouter/Gemini provider and model selection. Later-phase capabilities (chat, audio, detection, screenshots) are not present and their controls are hidden. Setup ends on a ready summary screen.
+Phases 1–4 are implemented: the desktop shell, local username profiles with OS credential storage, OpenRouter/Gemini provider and model selection, and interview setup with reviewed résumé/JD evidence and context-fit checks. Later-phase capabilities (chat, audio, detection, screenshots) are not present and their controls are hidden. Setup ends on a setup summary screen.
 
 ## Setup and run
 
@@ -55,13 +55,15 @@ If the directory is missing or not provisioned, username checks report a storage
 | `alpha.rs` | Applies decrease/increase/reset alpha actions, clamps to `0..=1`, rounds to two decimals, and emits `alpha-changed`. |
 | `capture.rs` | Platform-specific capture-protection request and status message. |
 | `shortcuts.rs` | Default shortcut actions and bindings, parsing and validation, global registration, per-press held tracking, conflict reporting, alpha dispatch, collapse dispatch, remapping, suspend/resume during capture, reset to defaults, and status DTOs. |
-| `window_mode.rs` | Collapse/restore state machine, saved window geometry, 64×64 circle sizing and top-left positioning, always-on-top preservation, maximize restoration, and `window-mode-changed` event. |
+| `window_mode.rs` | Collapse/restore state machine, saved window geometry, 64×64 circle sizing and top-left positioning, unminimize on collapse/restore, forced always-on-top, maximize restoration, and `window-mode-changed` event. |
 | `tray.rs` | Tray/menu-bar icon, Show and Quit menu items, left-click Show, and the `show_main_window` helper used by single-instance and tray actions. |
 | `profile.rs` | Username validation/normalization (trim, NFKC, full Unicode case fold, NFKC again, control-character and size rejection), namespaced SHA-256 profile digest, shared reservation directory resolution, atomic exclusive marker creation, link/reparse-point rejection, and Windows token-SID/macOS UID ownership checks. Distinguishes not reserved, owned by current account, owned by another account, not provisioned, invalid entry and storage failure. |
 | `vault.rs` | OS credential storage abstraction for Deepgram, OpenRouter and Gemini: Windows Credential Manager and macOS Keychain implementations, local/nonsyncing entries, existence check, read/write/delete, missing-vs-failure distinction, and zeroizing secret wrappers. |
 | `catalog.rs` | Async model discovery for OpenRouter and Gemini with a 10-second total deadline, pagination, response normalization/filtering, vision classification, error classification, and RAM catalog cache/active-request validation keyed by setup generation, credential revision and operation ID. |
-| `setup.rs` | In-memory setup state: active profile, key flags, manual-chat flag, provider/model selection, per-service credential revisions, catalog cache, active catalog requests, username/profile checks, profile activation, key-change commit/invalidation, provider/model selection, and cancellation. |
-| `commands.rs` | Tauri command wrappers and DTOs for setup, credentials, provider/model discovery, window/shortcut/alpha actions, and reveal-secret serialization with zeroized storage. |
+| `documents.rs` | Local in-memory TXT/PDF/DOCX extraction: 10 MB input bound, 5-second worker deadline, DOCX ZIP entry/expanded-size/XML bounds, PDF page bound and encryption check, quick-xml text extraction ignoring macros/relationships/remote resources, scanned/encrypted/corrupt/empty/poorly-extracted error classification, and original byte release after extraction. |
+| `interview.rs` | Interview type and context scope state, reviewed résumé/JD validation and token estimates, deterministic local résumé index with exact source spans (paragraphs, headings, employers, projects, roles, dates, technologies, responsibilities, results), project selection, and context-fit calculation (ceil(bytes/3), model max output or 4,096 fallback, max(512, 10% context) safety margin). |
+| `setup.rs` | In-memory setup state: active profile, key flags, manual-chat flag, provider/model selection, per-service credential revisions, catalog cache, active catalog requests, interview review state, username/profile checks, profile activation, key-change commit/invalidation, provider/model selection, interview settings/reviewed documents/project commits, and cancellation. |
+| `commands.rs` | Tauri command wrappers and DTOs for setup, credentials, provider/model discovery, document extraction, interview setup/reviewed documents/project selection, window/shortcut/alpha actions, and reveal-secret serialization with zeroized storage. |
 | `commands.rs` / existing modules | Phase 1 commands: app info, alpha, shortcuts, collapse state, quit. |
 
 ### Frontend (`src`)
@@ -74,7 +76,10 @@ If the directory is missing or not provisioned, username checks report a storage
 | `components/Welcome.tsx` | Welcome screen with Username form, Continue button, validation error slot, and local-profile/OS-login disclosure. |
 | `components/CredentialField.tsx` | Masked key field with saved-key indicator, Reveal/Hide/Edit/Save/Remove, blank-preserves-saved behavior, 15-second reveal timer, required warning, blur/navigation/window-blur/visibility/collapse remasking, temporary-value clearing, and busy state reporting. |
 | `components/ModelsStep.tsx` | Loads the catalog from Rust with operation IDs, discards stale responses, shows loading/error states, Refresh/Edit key/Choose another model actions, search, vision filter, text-output models, vision badges, context/output/option metadata, and model selection. |
-| `components/Titlebar.tsx` | Compact custom titlebar UI: product name, Shortcuts button, always-on-top toggle, minimize, maximize/restore, and Quit. |
+| `components/InterviewStep.tsx` | Interview type selection (Coding, Technical, HR/Behavioral, Custom), fixed English language placeholder, Interview context/Problem only scope selection with disclosure and scope-change notices, and data-flow explanation. |
+| `components/DocumentsStep.tsx` | Separate résumé and job description cards, paste or local TXT/PDF/DOCX extraction, editable previews, per-field review confirmation, per-field file errors without touching the other field, and review-and-continue gating. |
+| `components/DocumentCard.tsx` | Editable document preview textarea, masked file picker, extraction/source status, error display, and reviewed checkbox. |
+| `components/Titlebar.tsx` | Compact custom titlebar UI: product name, Shortcuts button, minimize-to-circle, maximize/restore, and Quit. |
 | `components/ShortcutsPanel.tsx` | In-session shortcut remapping dialog with current bindings, statuses, recording prompt, feedback, and Restore defaults. |
 | `lib/keyboard.ts` | Reload-shortcut detection/blocking, non-editable context-menu guard, modifier-key detection, and keyboard-event-to-accelerator conversion. |
 | `types.ts` | Strict TypeScript types matching Rust DTOs and events, including setup snapshots, credential services, model metadata, catalog errors and catalog responses. |
@@ -89,6 +94,7 @@ If the directory is missing or not provisioned, username checks report a storage
 - `reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "http2", "charset", "system-proxy"] }`
 - `sha2 = "0.10"`, `zeroize = "1"`
 - `icu_normalizer = "2.4"`, `icu_casemap = "2.4"`
+- `regex = "1"`, `quick-xml = "0.42"`, `zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }`, `pdf-extract = "0.12"`
 - Windows only: `webview2-com = "0.39"`, `windows = "0.62"` with `Win32_Foundation`, `Win32_Security`, `Win32_Security_Authorization`, `Win32_Security_Credentials`, `Win32_Storage_FileSystem`, `Win32_System_Com`, `Win32_System_Threading`, `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging`, and `windows-version = "0.1"`.
 - macOS only: `security-framework = "3.7"`, `security-framework-sys = "2.17"`, `libc = "0.2"`.
 
@@ -106,13 +112,11 @@ Frontend uses `@tauri-apps/api` v2, React 19, React DOM 19, Vite 8, and TypeScri
 
 ### `src-tauri/capabilities/default.json`
 
-Narrow grant for the `main` window only (unchanged for Phases 2–3; no HTTP, filesystem, or shell permission is exposed to the webview):
+Narrow grant for the `main` window only (no HTTP, filesystem, or shell permission is exposed to the webview):
 
 - `core:event:allow-listen`, `core:event:allow-unlisten`
-- `core:window:allow-is-always-on-top`, `core:window:allow-is-maximized`
-- `core:window:allow-minimize`
+- `core:window:allow-is-maximized`
 - `core:window:allow-outer-position`, `core:window:allow-set-position`
-- `core:window:allow-set-always-on-top`
 - `core:window:allow-start-dragging`, `core:window:allow-start-resize-dragging`
 - `core:window:allow-toggle-maximize`
 
@@ -128,7 +132,7 @@ Narrow grant for the `main` window only (unchanged for Phases 2–3; no HTTP, fi
 
 - Frameless transparent window with custom drag region on the titlebar; double-click toggles maximize/restore.
 - Eight invisible resize handles call `startResizeDragging` for edges and corners; hidden while maximized.
-- Titlebar controls: Shortcuts panel toggle, always-on-top toggle (`aria-pressed`), minimize, maximize/restore with switching icon/label, and Quit.
+- Titlebar controls: Shortcuts panel toggle, minimize-to-circle (same collapse behavior as `Ctrl/Cmd+Shift+C`), maximize/restore with switching icon/label, and Quit. There is no always-on-top disable toggle; the window stays pinned on top.
 - Closing the window or choosing Quit exits the app through the same Tauri exit path (`app.exit(0)`).
 - Window events update maximized state; focus events resync product, shortcuts, alpha, and window mode from Rust.
 - Single-instance plugin is registered first. A second launch calls `show_main_window`: unminimize, show, and focus the existing window without changing its in-memory setup state.
@@ -136,10 +140,10 @@ Narrow grant for the `main` window only (unchanged for Phases 2–3; no HTTP, fi
 
 ## Always-on-top and collapse mode
 
-- Always-on-top is enabled by default via window config.
-- `Ctrl/Cmd+Shift+C` (default, remappable) toggles collapsed mode from anywhere; in-app fallback works when the global binding conflicts.
-- Collapsing saves current physical inner size and outer position, whether the window was maximized, and its current always-on-top state; unmaximizes if needed; sets minimum size to 64×64, resizes the window to 64×64, moves it 12 logical pixels from the top-left of the current monitor, and forces always-on-top while collapsed.
-- Restoring sets minimum size back to 520×420, restores the saved size and position, re-maximizes if it was maximized, restores the previous always-on-top state, and emits `window-mode-changed`.
+- Always-on-top is permanent: enabled in window config, enforced at startup, collapse and restore, and there is no UI option to disable it.
+- `Ctrl/Cmd+Shift+C` (default, remappable) toggles collapsed mode from anywhere; in-app fallback works when the global binding conflicts. The titlebar Minimize button also collapses to the same circle instead of native minimize.
+- Collapsing unminimizes and shows the window first, saves current physical inner size and outer position, whether the window was maximized, unmaximizes if needed, sets minimum size to 64×64, resizes the window to 64×64, moves it 12 logical pixels from the top-left of the current monitor, and keeps always-on-top enabled.
+- Restoring sets minimum size back to 520×420, restores the saved size and position, unminimizes and shows the window, re-maximizes if it was maximized, keeps always-on-top enabled, and emits `window-mode-changed`.
 - Collapsed UI is a 64×64 circular button showing up to two product-name initials. Clicking it or pressing the shortcut restores the window. It can be dragged anywhere by pointer drag using physical window position updates (with device-pixel-ratio scaling). The circle is keyboard focusable and restores with Enter/Space.
 - Focus returns to the circle when collapsed and to the active setup control (Username on the first step) when restored.
 - While collapsed, the expanded shell stays mounted but hidden so setup state and saved-key indicators survive; temporary key values and revealed keys are masked on collapse.
@@ -177,6 +181,16 @@ Narrow grant for the `main` window only (unchanged for Phases 2–3; no HTTP, fi
 - Both providers share a 10-second total catalog deadline (per-request timeout uses remaining time), no access logging, and distinct error messages for bad credentials, missing access, rate limiting, timeout, network, provider unavailable, rejected request, invalid response, missing key, vault read failure, and no profile. The UI offers Refresh, Edit key and Choose another model on failure.
 - Catalog results live only in RAM per provider and credential revision/setup generation. UI and Rust discard stale results after navigation, key changes, profile changes, new selection or cancellation; each request carries an operation ID that the backend validates and cancellation targets only its own operation. The foreground UI rejects stale responses and checks provider, operation ID, setup generation and credential revision. Search filters by model name/ID; vision filter offers All/Supported/Not supported/Unknown; text-only models remain selectable. The model step states that discovery does not guarantee access to a model.
 
+## Interview setup and résumé evidence (Phase 4)
+
+- After model selection, the flow adds Interview setup → Résumé and job description → Setup summary (no separate résumé-evidence screen; the complete reviewed résumé and JD are pinned in RAM as permanent context for the session). Interview type options are Coding, Technical, HR/Behavioral, and Custom. Language is shown as the fixed English placeholder in Phase 4; the language choice arrives with listening setup in Phase 6.
+- Context scope defaults to Interview context. Problem only is recommended for Coding self-contained exercises and explains that both documents, their indexes, personal facts, and notes are omitted from answer requests while staying in RAM; it also states that another speaker or the user could still include personal details, personal questions are held with an explicit switch/practice choice, changes cancel queued sends and require review before wider disclosure, spoken text never changes scope, and detection has its own history policy. Widening from Problem only back to Interview context requires reviewing both texts again before continuing.
+- Résumé and job description are collected separately with paste or local TXT/PDF/DOCX file selection. Files are read into memory in the webview and sent as raw IPC bytes; Rust validates extension and size (10 MB input cap), extracts locally in a worker with a 5-second deadline, and drops original bytes. TXT accepts UTF-8/UTF-16 with BOM checks; PDF rejects encrypted files, more than 50 pages, scan-like output, corrupt content, or poor extraction, and bounds output to 1 MB; DOCX bounds entries (512), total expanded size (32 MB), document.xml (16 MB), and extracted text (1 MB), ignores macros, external relationships, remote resources, and non-document parts, and parses only `w:t` text in `word/document.xml`.
+- Extraction failures name the affected file type (`TXT`, `PDF`, or `DOCX`), preserve the existing preview and the other field, and offer paste or replacement. Separate editable previews require an explicit reviewed checkbox per field; editing a field or replacing it clears that field's review flag. Reviewing both sends exact texts to Rust, pins them in RAM for the session, builds the résumé index, and clears on profile activation.
+- The local in-memory résumé index is still built from the reviewed text with exact byte source spans per paragraph and extracted fields (employer, project, role, dates, technologies, responsibilities, results) using local headings and matching. It runs in RAM only and does not add an intermediate review screen or another model call.
+- Context fit estimates tokens as `ceil(UTF-8 bytes / 3)`, reserves the model's reported max output tokens (fallback 4,096), and a safety margin of `max(512, 10% of context)`. For Interview context, if the reviewed résumé + JD cannot fit or the model context limit is unknown, the Setup summary shows the warning with Edit shorter copy and Change model actions; both documents stay complete in RAM and the end of a résumé is never dropped silently. Problem only marks fit not applicable while keeping both documents in RAM.
+- Setup summary shows profile, Deepgram status, provider, model, interview type, language, context scope, pinned résumé/JD counts and estimates, context-fit status, and data destinations. It ends at the summary; no Start button is present yet (Phase 5 adds Start in manual mode).
+
 ## Capture protection
 
 - Windows: checks OS build with `windows-version`; requires Windows 10 version 2004 or later (build 19041+). Older builds skip `SetWindowDisplayAffinity` to avoid blank rectangles and report “Capture protection unavailable”.
@@ -211,6 +225,7 @@ Tauri commands (all custom app commands, available to the main window):
 - Phase 1: `get_app_info` → product name, platform, alpha, capture protection, shortcut list, window mode (`collapsed`, `alwaysOnTop`, `maximized`); `adjust_alpha(action)`; `rebind_shortcut(action, accelerator)`; `suspend_shortcuts()` / `resume_shortcuts()`; `reset_shortcuts()`; `toggle_window_collapsed()` / `set_window_collapsed(collapsed)`; `quit_app()`.
 - Phase 2: `check_username(username)` → `{ status: invalid|available|recognized|unavailable|storage_error, displayName, profileKey, message }`; `activate_profile(username, createNew)` → `SetupSnapshot`; `set_manual_chat(manualChat)` → `SetupSnapshot`; `save_credential(service, secret)` → `SetupSnapshot`; `remove_credential(service)` → `SetupSnapshot`; `reveal_credential(service)` → revealed key string (only on explicit UI action).
 - Phase 3: `select_provider(provider)` → `SetupSnapshot`; `discover_models(provider, refresh, operationId)` → `CatalogResponse`; `cancel_catalog_discovery(provider, operationId)`; `select_model(provider, modelId)` → `SetupSnapshot`.
+- Phase 4: `extract_document` (raw byte body with `x-document-extension` header) → `DocumentExtraction` or structured `DocumentExtractionError`; `set_interview_settings(interviewType, contextScope)` → `SetupSnapshot`; `review_documents(resumeText, jobDescriptionText)` → `SetupSnapshot`; `select_project(projectId)` remains available in backend state but is not used by the current UI flow.
 - Command arguments use Tauri's camelCase JS keys; the Rust handlers use snake_case parameter names. Provider values are `openrouter` and `gemini`; credential services are `deepgram`, `openrouter` and `gemini`.
 
 Events emitted from Rust:
@@ -231,4 +246,6 @@ Code and documentation were reviewed only; the app was not built, run, or manual
 - Provisioning scripts on a clean Windows/macOS machine and cross-account behavior: a different OS account must see `Username unavailable`; a missing directory must show a storage/provisioning error; owners must reopen their profile.
 - Credential Manager/Keychain save, overwrite, remove, existence, reveal, and failure behavior; local/nonsyncing attributes; blank-field preservation; 15-second/blur/navigation/collapse remasking.
 - OpenRouter and Gemini live catalog requests with real keys (never run during development), pagination, filtering of Decision/non-text models, error classification, 10-second timeout, stale response/cancellation races, and UI search/vision filtering.
+- Phase 4 manual verification: new Rust dependencies (`zip`, `pdf-extract`, `quick-xml`, `regex`) resolve and compile; raw IPC byte extraction works under WebView2/WKWebView; TXT/PDF/DOCX extraction, scanned/encrypted/corrupt/empty/poor bounds, timeouts, DOCX ZIP bomb/entry limits, and file-type error naming; separate previews preserve the other field and edits; review gating and pinned RAM texts; résumé index spans; context-fit summary offer behavior; scope widening re-review; summary contents and data destinations.
 - CSP/WebView2/Tauri IPC behavior under `npm run tauri dev` and packaged builds, including macOS Keychain prompts and shared-directory ACL inheritance on Windows.
+- Minimize-to-circle, `Ctrl/Cmd+Shift+C` restore from minimized/collapsed state, always-on-top permanence, and absence of the removed always-on-top toggle.

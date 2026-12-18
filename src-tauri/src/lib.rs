@@ -2,6 +2,8 @@ mod alpha;
 mod capture;
 mod catalog;
 mod commands;
+mod documents;
+mod interview;
 mod profile;
 mod setup;
 mod shortcuts;
@@ -117,6 +119,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let _ = window.set_always_on_top(true);
     window.show()?;
     window.set_focus()?;
     Ok(())
@@ -153,6 +156,10 @@ pub fn run() {
             commands::discover_models,
             commands::cancel_catalog_discovery,
             commands::select_model,
+            commands::extract_document,
+            commands::set_interview_settings,
+            commands::review_documents,
+            commands::select_project,
             commands::quit_app
         ])
         .on_window_event(|window, event| {

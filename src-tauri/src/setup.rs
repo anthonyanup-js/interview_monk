@@ -4,6 +4,10 @@ use std::sync::MutexGuard;
 use serde::Serialize;
 
 use crate::catalog::{AnswerProvider, ModelInfo};
+use crate::interview::{
+    self, ContextScope, InterviewSnapshot, InterviewState, InterviewType,
+    PreparedReviewedDocuments,
+};
 use crate::profile::{self, ReservationLookup};
 use crate::state::AppState;
 use crate::vault::{self, CredentialService};
@@ -83,6 +87,7 @@ pub struct SetupState {
     pub active_catalog_requests: HashMap<AnswerProvider, ActiveCatalogRequest>,
     pub canceled_catalog_operations: HashSet<u64>,
     pub next_request_id: u64,
+    pub interview: InterviewState,
 }
 
 impl Default for SetupState {
@@ -99,6 +104,7 @@ impl Default for SetupState {
             active_catalog_requests: HashMap::new(),
             canceled_catalog_operations: HashSet::new(),
             next_request_id: 0,
+            interview: InterviewState::default(),
         }
     }
 }
@@ -113,6 +119,7 @@ pub struct SetupSnapshot {
     pub selected_model: Option<ModelInfo>,
     pub setup_generation: u64,
     pub credential_revisions: CredentialRevisions,
+    pub interview: InterviewSnapshot,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -157,6 +164,7 @@ pub fn snapshot_of(setup: &SetupState) -> SetupSnapshot {
         selected_model: setup.selected_model.clone(),
         setup_generation: setup.setup_generation,
         credential_revisions: setup.credential_revisions,
+        interview: interview::snapshot(&setup.interview, setup.selected_model.as_ref()),
     }
 }
 
@@ -282,6 +290,7 @@ pub fn commit_profile(state: &AppState, prepared: PreparedProfile) -> SetupSnaps
     setup.catalog_cache.clear();
     setup.active_catalog_requests.clear();
     setup.canceled_catalog_operations.clear();
+    setup.interview = InterviewState::default();
     snapshot_of(&setup)
 }
 
@@ -436,6 +445,58 @@ pub fn select_model(
         .ok_or_else(|| "That model is not in the current catalog. Refresh and try again.".to_string())?;
     setup.selected_model = Some(model);
     setup.active_catalog_requests.remove(&provider);
+    Ok(snapshot_of(&setup))
+}
+
+pub fn set_interview_settings(
+    state: &AppState,
+    interview_type: InterviewType,
+    context_scope: ContextScope,
+) -> Result<SetupSnapshot, String> {
+    let mut setup = state
+        .setup
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if setup.profile.is_none() {
+        return Err("Select a profile first.".to_string());
+    }
+    setup.interview.set_settings(interview_type, context_scope);
+    Ok(snapshot_of(&setup))
+}
+
+pub fn commit_reviewed_documents(
+    state: &AppState,
+    expected_generation: u64,
+    expected_profile_key: &str,
+    prepared: PreparedReviewedDocuments,
+) -> Result<SetupSnapshot, String> {
+    let mut setup = state
+        .setup
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let profile_key = match setup.profile.as_ref() {
+        Some(profile) => profile.profile_key.clone(),
+        None => return Err("Select a profile first.".to_string()),
+    };
+    if setup.setup_generation != expected_generation || profile_key != expected_profile_key {
+        return Err("The profile changed before the documents were reviewed.".to_string());
+    }
+    setup.interview.apply_prepared(prepared);
+    Ok(snapshot_of(&setup))
+}
+
+pub fn select_project(
+    state: &AppState,
+    project_id: Option<String>,
+) -> Result<SetupSnapshot, String> {
+    let mut setup = state
+        .setup
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if setup.profile.is_none() {
+        return Err("Select a profile first.".to_string());
+    }
+    setup.interview.select_project(project_id.as_deref())?;
     Ok(snapshot_of(&setup))
 }
 

@@ -4,6 +4,8 @@ use zeroize::Zeroizing;
 
 use crate::alpha::apply_alpha_action;
 use crate::catalog::{self, AnswerProvider, CatalogResponse};
+use crate::documents::{self, DocumentExtraction, DocumentExtractionError};
+use crate::interview::{self, ContextScope, InterviewType};
 use crate::setup::{self, SetupSnapshot, UsernameCheckResponse, UsernameCheckStatus};
 use crate::shortcuts::{self, ShortcutAction, ShortcutInfo};
 use crate::state::{AppState, CaptureProtection};
@@ -293,6 +295,75 @@ pub fn select_model(
 ) -> Result<SetupSnapshot, String> {
     let state = app.state::<AppState>();
     setup::select_model(state.inner(), provider, &model_id)
+}
+
+#[tauri::command]
+pub async fn extract_document(
+    request: tauri::ipc::Request<'_>,
+) -> Result<DocumentExtraction, DocumentExtractionError> {
+    let extension = request
+        .headers()
+        .get("x-document-extension")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => {
+            if bytes.len() > documents::MAX_FILE_BYTES {
+                return Err(documents::too_large_error(&extension));
+            }
+            bytes.clone()
+        }
+        _ => return Err(documents::invalid_request_error()),
+    };
+    let extension_for_error = extension.clone();
+    tauri::async_runtime::spawn_blocking(move || documents::extract_document(&extension, bytes))
+        .await
+        .map_err(|_| documents::internal_extraction_error(&extension_for_error))?
+}
+
+#[tauri::command]
+pub fn set_interview_settings(
+    app: AppHandle,
+    interview_type: InterviewType,
+    context_scope: ContextScope,
+) -> Result<SetupSnapshot, String> {
+    let state = app.state::<AppState>();
+    setup::set_interview_settings(state.inner(), interview_type, context_scope)
+}
+
+#[tauri::command]
+pub async fn review_documents(
+    app: AppHandle,
+    resume_text: String,
+    job_description_text: String,
+) -> Result<SetupSnapshot, String> {
+    let active = {
+        let state = app.state::<AppState>();
+        setup::active_profile(state.inner())
+            .ok_or_else(|| "Select a profile first.".to_string())?
+    };
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        interview::prepare_reviewed_documents(&resume_text, &job_description_text)
+    })
+    .await
+    .map_err(|_| "The documents could not be reviewed.".to_string())??;
+    let state = app.state::<AppState>();
+    setup::commit_reviewed_documents(
+        state.inner(),
+        active.setup_generation,
+        &active.profile_key,
+        prepared,
+    )
+}
+
+#[tauri::command]
+pub fn select_project(
+    app: AppHandle,
+    project_id: Option<String>,
+) -> Result<SetupSnapshot, String> {
+    let state = app.state::<AppState>();
+    setup::select_project(state.inner(), project_id)
 }
 
 #[tauri::command]
