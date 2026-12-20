@@ -2117,3 +2117,345 @@ button {
   color: var(--color-text);
 }
 
+
+.language-hints {
+  margin-top: 4px;
+}
+
+.language-hint-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 2px 8px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 6px;
+  margin: 4px 0;
+  border: 1px solid var(--color-divider);
+  border-radius: 4px;
+  background-color: var(--bg-panel-raised);
+}
+
+.language-hint-option {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.session-header {
+  flex-wrap: wrap;
+}
+
+.session-listening {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.listening-status {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--color-muted);
+}
+
+.listening-indicator {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 1px solid var(--color-divider);
+  background-color: var(--color-matte);
+}
+
+.listening-indicator.is-listening {
+  border-color: var(--color-text);
+  background-color: var(--color-text);
+}
+
+.listening-indicator.is-starting,
+.listening-indicator.is-reconnecting {
+  border-color: var(--color-text);
+  background-color: var(--color-charcoal);
+}
+
+.listening-indicator.is-stopping,
+.listening-indicator.is-unavailable {
+  border-color: var(--color-muted);
+  background-color: var(--color-charcoal);
+}
+
+.listening-state {
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.listening-source {
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audio-level {
+  display: inline-block;
+  width: 44px;
+  height: 8px;
+  border: 1px solid var(--color-divider);
+  background-color: var(--bg-panel);
+  overflow: hidden;
+}
+
+.audio-level-fill {
+  display: block;
+  height: 100%;
+  background-color: var(--color-text);
+}
+
+.listening-button {
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.listening-button.is-stop {
+  border-color: var(--color-text);
+}
+
+.listening-header-note {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--color-divider);
+  background-color: var(--bg-panel);
+  color: var(--color-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.audio-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 170px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--color-divider);
+  border-radius: 4px;
+  background-color: var(--bg-panel-raised);
+}
+
+.audio-source-list-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.audio-source-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  text-align: left;
+  padding: 4px 6px;
+  border: 1px solid var(--color-divider);
+  border-radius: 4px;
+  background-color: var(--bg-panel);
+  color: var(--color-text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.audio-source-option.is-selected {
+  border-color: var(--color-text);
+  background-color: var(--color-charcoal);
+}
+
+.audio-source-option:disabled {
+  color: var(--color-muted);
+  cursor: not-allowed;
+}
+
+.audio-source-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.audio-source-badge {
+  font-size: 10px;
+  padding: 0 4px;
+  border: 1px solid var(--color-divider);
+  border-radius: 3px;
+  color: var(--color-muted);
+  font-weight: 400;
+}
+
+.audio-source-detail {
+  font-size: 11px;
+  color: var(--color-muted);
+}
+
+.speech-review-panel {
+  flex: 0 0 auto;
+  max-height: 190px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--color-divider);
+  background-color: var(--bg-panel);
+  font-size: 12px;
+}
+
+.speech-review-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.speech-review-note {
+  color: var(--color-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.speech-live-turn,
+.speech-draft {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--color-divider);
+  border-radius: 5px;
+  background-color: var(--bg-panel-raised);
+}
+
+.speech-live-head,
+.speech-draft-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.speech-live-text,
+.speech-draft-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--color-text);
+  font-size: 13px;
+  line-height: 1.5;
+  user-select: text;
+}
+
+.speech-draft-meta,
+.speech-draft-badges {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  color: var(--color-muted);
+  font-size: 11px;
+}
+
+.speech-draft-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.speech-draft-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.speech-draft-input {
+  min-height: 54px;
+  resize: vertical;
+  font-size: 13px;
+  padding: 6px 8px;
+}
+
+.glossary-mark {
+  background-color: var(--color-charcoal);
+  color: var(--color-text);
+  border-bottom: 2px solid var(--color-text);
+  padding: 0 1px;
+}
+
+.glossary-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.glossary-suggestion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid var(--color-divider);
+  border-radius: 4px;
+  background-color: var(--bg-panel);
+}
+
+.glossary-suggestion-text {
+  color: var(--color-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.glossary-alternatives {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.listening-gap-notice,
+.listening-error {
+  margin: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--color-text);
+  border-radius: 4px;
+  background-color: var(--bg-panel-raised);
+  color: var(--color-text);
+  font-size: 12px;
+  line-height: 1.5;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.collapsed-stop-button {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  z-index: 2;
+  padding: 1px 4px;
+  border: 1px solid var(--color-text);
+  border-radius: 4px;
+  background-color: var(--color-matte);
+  color: var(--color-text);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.collapsed-circle.is-listening {
+  border-color: var(--color-text);
+  background-color: var(--color-charcoal);
+}

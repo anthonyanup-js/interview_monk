@@ -4,9 +4,11 @@ use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
 
 use crate::alpha::apply_alpha_action;
+use crate::audio::{self, AudioSourceCatalog};
 use crate::catalog::{self, AnswerProvider, CatalogResponse};
 use crate::documents::{self, DocumentExtraction, DocumentExtractionError};
-use crate::interview::{self, ContextScope, InterviewType};
+use crate::interview::{self, ContextScope, InterviewType, TranscriptionLanguageConfig};
+use crate::listening::{self, ListeningSnapshot};
 use crate::session::{
     self, AnswerChannelEvent, GeminiThinkingSetting, LinkedCodeRef, ReplyTargetInput,
     ResponseMode, SendQuestionOutcome, SessionReviewDocuments, SessionSnapshot,
@@ -351,10 +353,16 @@ pub fn set_interview_settings(
     app: AppHandle,
     interview_type: InterviewType,
     context_scope: ContextScope,
+    transcription_language: TranscriptionLanguageConfig,
 ) -> Result<SetupSnapshot, String> {
     reject_setup_change_during_session(&app)?;
     let state = app.state::<AppState>();
-    setup::set_interview_settings(state.inner(), interview_type, context_scope)
+    setup::set_interview_settings(
+        state.inner(),
+        interview_type,
+        context_scope,
+        transcription_language,
+    )
 }
 
 #[tauri::command]
@@ -429,6 +437,7 @@ pub fn send_question(
     linked_code: Option<LinkedCodeRef>,
     base_revision: u64,
     allow_personal_in_problem_only: bool,
+    speech_draft_id: Option<String>,
     channel: Channel<AnswerChannelEvent>,
 ) -> Result<SendQuestionOutcome, String> {
     let state = app.state::<AppState>();
@@ -441,6 +450,7 @@ pub fn send_question(
         linked_code,
         base_revision,
         allow_personal_in_problem_only,
+        speech_draft_id,
         channel,
     )
 }
@@ -669,6 +679,96 @@ pub fn widen_session_scope(
         session_id,
         resume_reviewed,
         job_description_reviewed,
+        base_revision,
+    )
+}
+
+#[tauri::command]
+pub async fn list_audio_sources() -> AudioSourceCatalog {
+    match tauri::async_runtime::spawn_blocking(audio::list_sources).await {
+        Ok(catalog) => catalog,
+        Err(_) => AudioSourceCatalog {
+            platform: "other",
+            process_capture_supported: false,
+            process_capture_reason: Some(
+                "The audio source list could not be loaded.".to_string(),
+            ),
+            output_capture_supported: false,
+            output_capture_reason: Some(
+                "The audio source list could not be loaded.".to_string(),
+            ),
+            apps: Vec::new(),
+            devices: Vec::new(),
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn select_listening_source(
+    app: AppHandle,
+    session_id: u64,
+    source_id: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    listening::select_listening_source(&app, session_id, source_id, base_revision).await
+}
+
+#[tauri::command]
+pub fn start_listening(
+    app: AppHandle,
+    session_id: u64,
+) -> Result<ListeningSnapshot, String> {
+    let state = app.state::<AppState>();
+    listening::start_listening(&app, state.inner(), session_id)
+}
+
+#[tauri::command]
+pub async fn stop_listening(
+    app: AppHandle,
+    session_id: u64,
+) -> Result<Option<ListeningSnapshot>, String> {
+    listening::stop_listening_core(&app, Some(session_id)).await
+}
+
+#[tauri::command]
+pub fn edit_speech_draft(
+    app: AppHandle,
+    session_id: u64,
+    draft_id: String,
+    text: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    listening::edit_speech_draft(state.inner(), session_id, draft_id, text, base_revision)
+}
+
+#[tauri::command]
+pub fn clear_speech_draft(
+    app: AppHandle,
+    session_id: u64,
+    draft_id: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    listening::clear_speech_draft(state.inner(), session_id, draft_id, base_revision)
+}
+
+#[tauri::command]
+pub fn apply_speech_correction(
+    app: AppHandle,
+    session_id: u64,
+    draft_id: String,
+    suggestion_id: String,
+    replacement: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    listening::apply_speech_correction(
+        state.inner(),
+        session_id,
+        draft_id,
+        suggestion_id,
+        replacement,
         base_revision,
     )
 }

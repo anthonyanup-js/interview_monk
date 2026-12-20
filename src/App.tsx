@@ -70,6 +70,8 @@ function App() {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [setupFocusSignal, setSetupFocusSignal] = useState(0);
   const [sessionSnapshot, setSessionSnapshot] = useState<SessionSnapshot | null>(null);
+  const [listeningActive, setListeningActive] = useState(false);
+  const [listeningSessionId, setListeningSessionId] = useState<number | null>(null);
 
   const shortcutsButtonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -507,16 +509,35 @@ function App() {
 
   const handleSessionStarted = useCallback((snapshot: SessionSnapshot) => {
     setSessionSnapshot(snapshot);
+    setListeningActive(false);
+    setListeningSessionId(snapshot.sessionId);
     setPanelOpen(false);
     setFeedback(null);
   }, []);
 
   const handleSessionEnded = useCallback(() => {
     setSessionSnapshot(null);
+    setListeningActive(false);
+    setListeningSessionId(null);
     setPanelOpen(false);
     setFeedback(null);
     setSetupFocusSignal((value) => value + 1);
   }, []);
+
+  const handleListeningActivityChange = useCallback(
+    (sessionId: number, active: boolean) => {
+      setListeningSessionId(sessionId);
+      setListeningActive(active);
+    },
+    [],
+  );
+
+  const handleCollapsedStopListening = useCallback(() => {
+    if (listeningSessionId === null) {
+      return;
+    }
+    void invoke("stop_listening", { sessionId: listeningSessionId }).catch(() => {});
+  }, [listeningSessionId]);
 
   const handleTitlebarMouseDown = useCallback(
     (event: ReactMouseEvent<HTMLElement>) => {
@@ -670,6 +691,7 @@ function App() {
               shortcutsPanelOpen={panelOpen}
               focusSignal={setupFocusSignal}
               onSessionEnded={handleSessionEnded}
+              onListeningActivityChange={handleListeningActivityChange}
             />
           ) : (
             <SetupFlow
@@ -726,7 +748,7 @@ function App() {
           <button
             ref={circleButtonRef}
             type="button"
-            className="collapsed-circle"
+            className={`collapsed-circle${listeningActive ? " is-listening" : ""}`}
             aria-label="Restore window"
             title="Drag to move, click or press shortcut to restore"
             onPointerDown={handleCirclePointerDown}
@@ -739,6 +761,21 @@ function App() {
               {initials}
             </span>
           </button>
+          {listeningActive ? (
+            <button
+              type="button"
+              className="collapsed-stop-button"
+              aria-label="Stop listening"
+              title="Stop listening"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                handleCollapsedStopListening();
+              }}
+            >
+              Stop
+            </button>
+          ) : null}
         </div>
       ) : null}
     </>

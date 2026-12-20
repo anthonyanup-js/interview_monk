@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import { AnswerMarkdown } from "./AnswerMarkdown";
 import { SessionModelDialog } from "./SessionModelDialog";
@@ -15,17 +16,23 @@ import type {
   AnswerChannelEvent,
   AnswerProvider,
   AttemptStatus,
+  AudioSourceCatalog,
   ContextScope,
   GeminiThinkingSetting,
+  GlossarySuggestion,
   GroundingConflict,
   GroundingPrompt,
   InterviewType,
+  ListeningChangedPayload,
+  ListeningSnapshot,
+  ListeningState,
   QuestionRecord,
   ReplyTargetInput,
   ResponseMode,
   SendQuestionOutcome,
   SessionReviewDocuments,
   SessionSnapshot,
+  SpeechDraft,
 } from "../types";
 
 const STANDARD_LANGUAGES: ReadonlyArray<string> = [
@@ -180,11 +187,72 @@ interface PendingDelta {
   chunks: PendingDeltaChunk[];
 }
 
+function listeningStateLabel(state: ListeningState): string {
+  switch (state) {
+    case "starting":
+      return "Starting";
+    case "listening":
+      return "Listening";
+    case "reconnecting":
+      return "Reconnecting";
+    case "stopping":
+      return "Stopping";
+    case "unavailable":
+      return "Unavailable";
+    default:
+      return "Off";
+  }
+}
+
+function speechDraftOriginLabel(origin: SpeechDraft["origin"]): string {
+  switch (origin) {
+    case "stopped":
+      return "Stopped draft";
+    case "interrupted":
+      return "Interrupted speech";
+    case "gap":
+      return "Audio gap";
+    default:
+      return "Final turn";
+  }
+}
+
+function draftTextSegments(
+  text: string,
+  suggestions: GlossarySuggestion[],
+): Array<{ text: string; highlighted: boolean }> {
+  const ranges = [...suggestions]
+    .filter((suggestion) => suggestion.start < suggestion.end)
+    .sort((left, right) => left.start - right.start);
+  if (ranges.length === 0) {
+    return [{ text, highlighted: false }];
+  }
+  const segments: Array<{ text: string; highlighted: boolean }> = [];
+  let cursor = 0;
+  for (const range of ranges) {
+    if (range.start > cursor) {
+      segments.push({ text: text.slice(cursor, range.start), highlighted: false });
+    }
+    if (range.end > cursor) {
+      segments.push({
+        text: text.slice(Math.max(cursor, range.start), range.end),
+        highlighted: true,
+      });
+      cursor = range.end;
+    }
+  }
+  if (cursor < text.length) {
+    segments.push({ text: text.slice(cursor), highlighted: false });
+  }
+  return segments;
+}
+
 interface SessionWorkspaceProps {
   initialSnapshot: SessionSnapshot;
   shortcutsPanelOpen: boolean;
   focusSignal: number;
   onSessionEnded: () => void;
+  onListeningActivityChange?: (sessionId: number, active: boolean) => void;
 }
 
 export function SessionWorkspace({
@@ -192,6 +260,7 @@ export function SessionWorkspace({
   shortcutsPanelOpen,
   focusSignal,
   onSessionEnded,
+  onListeningActivityChange,
 }: SessionWorkspaceProps) {
   const [snapshot, setSnapshot] = useState<SessionSnapshot>(initialSnapshot);
   const snapshotRef = useRef<SessionSnapshot>(initialSnapshot);
@@ -247,6 +316,18 @@ export function SessionWorkspace({
   const [highlightAttemptId, setHighlightAttemptId] = useState<string | null>(null);
   const [clockMs, setClockMs] = useState(() => Date.now());
   const [visibleQuestionCount, setVisibleQuestionCount] = useState(40);
+  const [sourceCatalog, setSourceCatalog] = useState<AudioSourceCatalog | null>(null);
+  const [sourceCatalogLoading, setSourceCatalogLoading] = useState(false);
+  const [sourceCatalogError, setSourceCatalogError] = useState<string | null>(null);
+  const [sourceSelectingId, setSourceSelectingId] = useState<string | null>(null);
+  const [listeningActionBusy, setListeningActionBusy] = useState(false);
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [draftEditText, setDraftEditText] = useState("");
+  const [draftBusyId, setDraftBusyId] = useState<string | null>(null);
+  const [draftError, setDraftError] = useState<{ draftId: string; message: string } | null>(
+    null,
+  );
+  const pendingSpeechDraftRef = useRef<{ id: string; text: string } | null>(null);
   const showEarlierPreserveRef = useRef<{ height: number; top: number } | null>(null);
 
   const channelRef = useRef<Channel<AnswerChannelEvent> | null>(null);
@@ -301,10 +382,34 @@ export function SessionWorkspace({
       mergedAny = true;
       return { ...question, attempts };
     });
-    const merged = mergedAny ? { ...next, questions: mergedQuestions } : next;
+    const mergedQuestionsValue = mergedAny ? { ...next, questions: mergedQuestions } : next;
+    const merged =
+      mergedQuestionsValue.listening.sequence < current.listening.sequence
+        ? { ...mergedQuestionsValue, listening: current.listening }
+        : mergedQuestionsValue;
     snapshotRef.current = merged;
     setSnapshot(merged);
   }, []);
+
+  const applyListeningUpdate = useCallback(
+    (incoming: ListeningSnapshot, sessionRevision?: number) => {
+      const current = snapshotRef.current;
+      if (incoming.sequence < current.listening.sequence) {
+        return;
+      }
+      const next: SessionSnapshot = {
+        ...current,
+        revision:
+          sessionRevision !== undefined
+            ? Math.max(current.revision, sessionRevision)
+            : current.revision,
+        listening: incoming,
+      };
+      snapshotRef.current = next;
+      setSnapshot(next);
+    },
+    [],
+  );
 
   const applyDeltaNow = useCallback(
     (
@@ -526,6 +631,69 @@ export function SessionWorkspace({
   }, []);
 
   useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen<ListeningChangedPayload>("listening-changed", (event) => {
+      if (disposed) {
+        return;
+      }
+      const payload = event.payload;
+      if (payload.sessionId !== snapshotRef.current.sessionId) {
+        return;
+      }
+      applyListeningUpdate(payload.listening, payload.sessionRevision);
+    })
+      .then((cleanup) => {
+        if (disposed) {
+          cleanup();
+        } else {
+          unlisten = cleanup;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [applyListeningUpdate]);
+
+  useEffect(() => {
+    let disposed = false;
+    setSourceCatalogLoading(true);
+    setSourceCatalogError(null);
+    void invoke<AudioSourceCatalog>("list_audio_sources")
+      .then((catalog) => {
+        if (!disposed) {
+          setSourceCatalog(catalog);
+        }
+      })
+      .catch(() => {
+        if (!disposed) {
+          setSourceCatalogError("The audio source list could not be loaded.");
+        }
+      })
+      .finally(() => {
+        if (!disposed) {
+          setSourceCatalogLoading(false);
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  const currentListeningActive =
+    snapshot.listening.desired ||
+    snapshot.listening.state === "starting" ||
+    snapshot.listening.state === "listening" ||
+    snapshot.listening.state === "reconnecting" ||
+    snapshot.listening.state === "stopping";
+
+  useEffect(() => {
+    onListeningActivityChange?.(snapshot.sessionId, currentListeningActive);
+  }, [onListeningActivityChange, snapshot.sessionId, currentListeningActive]);
+
+  useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState !== "hidden") {
         return;
@@ -537,6 +705,16 @@ export function SessionWorkspace({
         void invoke<void>("abort_answer", {
           sessionId: current.sessionId,
           attemptId: current.activeAttemptId,
+        }).catch(() => {});
+      }
+      if (
+        current.listening.desired ||
+        current.listening.state === "starting" ||
+        current.listening.state === "listening" ||
+        current.listening.state === "reconnecting"
+      ) {
+        void invoke<ListeningSnapshot | null>("stop_listening", {
+          sessionId: current.sessionId,
         }).catch(() => {});
       }
     };
@@ -648,6 +826,7 @@ export function SessionWorkspace({
   const submitQuestion = async (
     textOverride?: string,
     allowPersonalInProblemOnly = false,
+    speechDraftId: string | null = null,
   ) => {
     const current = snapshotRef.current;
     if (current.activeAttemptId) {
@@ -657,7 +836,12 @@ export function SessionWorkspace({
     if (sendingRef.current) {
       return;
     }
-    const raw = textOverride ?? draft;
+    const raw =
+      speechDraftId !== null
+        ? (textOverride ??
+          current.listening.drafts.find((entry) => entry.id === speechDraftId)?.text ??
+          "")
+        : (textOverride ?? draft);
     const trimmed = raw.trim();
     if (trimmed.length === 0) {
       return;
@@ -677,6 +861,7 @@ export function SessionWorkspace({
     setComposerError(null);
     setComposerNotice(null);
     setActivePrompt(null);
+    pendingSpeechDraftRef.current = null;
     const channel = new Channel<AnswerChannelEvent>();
     channel.onmessage = handleChannelEvent;
     channelRef.current = channel;
@@ -694,12 +879,16 @@ export function SessionWorkspace({
           : null,
         baseRevision: current.revision,
         allowPersonalInProblemOnly,
+        speechDraftId,
         channel,
       });
       if (outcome.status === "accepted") {
-        setDraft((current) =>
-          current === raw || current.trim() === trimmed ? "" : current,
-        );
+        pendingSpeechDraftRef.current = null;
+        if (speechDraftId === null) {
+          setDraft((current) =>
+            current === raw || current.trim() === trimmed ? "" : current,
+          );
+        }
         setLinkedCode((current) =>
           current &&
           linkedCode &&
@@ -711,10 +900,13 @@ export function SessionWorkspace({
         setReplyTarget("auto");
         setActivePrompt(null);
       } else {
+        pendingSpeechDraftRef.current =
+          speechDraftId !== null ? { id: speechDraftId, text: trimmed } : null;
         setActivePrompt(outcome.prompt ?? null);
         setComposerError(outcome.message ?? "The message was not sent.");
       }
     } catch (error: unknown) {
+      pendingSpeechDraftRef.current = null;
       setComposerError(errorText(error, "The message could not be sent."));
     } finally {
       sendingRef.current = false;
@@ -766,6 +958,214 @@ export function SessionWorkspace({
       setComposerError(errorText(error, "The answer could not be stopped."));
     });
   }, []);
+
+  const handleStartListening = async () => {
+    if (listeningActionBusy) {
+      return;
+    }
+    const current = snapshotRef.current;
+    setListeningActionBusy(true);
+    setComposerError(null);
+    try {
+      const next = await invoke<ListeningSnapshot>("start_listening", {
+        sessionId: current.sessionId,
+      });
+      applyListeningUpdate(next);
+    } catch (error: unknown) {
+      setComposerError(errorText(error, "Listening could not start."));
+    } finally {
+      setListeningActionBusy(false);
+    }
+  };
+
+  const handleStopListening = async () => {
+    const current = snapshotRef.current;
+    if (listeningActionBusy) {
+      return;
+    }
+    setListeningActionBusy(true);
+    setComposerError(null);
+    try {
+      const next = await invoke<ListeningSnapshot | null>("stop_listening", {
+        sessionId: current.sessionId,
+      });
+      if (next) {
+        applyListeningUpdate(next);
+      }
+    } catch (error: unknown) {
+      setComposerError(errorText(error, "Listening could not be stopped."));
+    } finally {
+      setListeningActionBusy(false);
+    }
+  };
+
+  const handleSelectAudioSource = async (sourceId: string) => {
+    if (sourceSelectingId !== null) {
+      return;
+    }
+    const current = snapshotRef.current;
+    if (sourceId === current.listening.selectedSourceId) {
+      return;
+    }
+    setSourceSelectingId(sourceId);
+    setSourceCatalogError(null);
+    setComposerError(null);
+    try {
+      const next = await invoke<SessionSnapshot>("select_listening_source", {
+        sessionId: current.sessionId,
+        sourceId,
+        baseRevision: current.revision,
+      });
+      applySnapshot(next);
+      setComposerNotice(
+        "Audio source selected. Start listening when ready; the microphone is never used.",
+      );
+    } catch (error: unknown) {
+      setSourceCatalogError(errorText(error, "The audio source could not be selected."));
+    } finally {
+      setSourceSelectingId(null);
+    }
+  };
+
+  const openDraftEditor = (draft: SpeechDraft) => {
+    setEditingDraftId(draft.id);
+    setDraftEditText(draft.text);
+    setDraftError(null);
+  };
+
+  const closeDraftEditor = () => {
+    setEditingDraftId(null);
+    setDraftEditText("");
+  };
+
+  const handleSaveDraft = async (draftId: string) => {
+    if (draftBusyId) {
+      return;
+    }
+    if (draftEditText.trim().length === 0) {
+      setDraftError({ draftId, message: "Enter draft text or discard the draft." });
+      return;
+    }
+    const current = snapshotRef.current;
+    setDraftBusyId(draftId);
+    setDraftError(null);
+    try {
+      const next = await invoke<SessionSnapshot>("edit_speech_draft", {
+        sessionId: current.sessionId,
+        draftId,
+        text: draftEditText,
+        baseRevision: current.revision,
+      });
+      applySnapshot(next);
+      closeDraftEditor();
+      setComposerNotice("Speech draft updated locally. Nothing was sent.");
+    } catch (error: unknown) {
+      setDraftError({
+        draftId,
+        message: errorText(error, "The speech draft could not be saved."),
+      });
+    } finally {
+      setDraftBusyId(null);
+    }
+  };
+
+  const handleClearDraft = async (draftId: string) => {
+    if (draftBusyId) {
+      return;
+    }
+    const current = snapshotRef.current;
+    setDraftBusyId(draftId);
+    setDraftError(null);
+    try {
+      const next = await invoke<SessionSnapshot>("clear_speech_draft", {
+        sessionId: current.sessionId,
+        draftId,
+        baseRevision: current.revision,
+      });
+      applySnapshot(next);
+      if (editingDraftId === draftId) {
+        closeDraftEditor();
+      }
+      setComposerNotice("Speech draft discarded. Nothing was sent.");
+    } catch (error: unknown) {
+      setDraftError({
+        draftId,
+        message: errorText(error, "The speech draft could not be discarded."),
+      });
+    } finally {
+      setDraftBusyId(null);
+    }
+  };
+
+  const handleApplySuggestion = async (
+    draftId: string,
+    suggestionId: string,
+    replacement: string,
+  ) => {
+    if (draftBusyId) {
+      return;
+    }
+    const current = snapshotRef.current;
+    setDraftBusyId(draftId);
+    setDraftError(null);
+    try {
+      const next = await invoke<SessionSnapshot>("apply_speech_correction", {
+        sessionId: current.sessionId,
+        draftId,
+        suggestionId,
+        replacement,
+        baseRevision: current.revision,
+      });
+      applySnapshot(next);
+      setComposerNotice("Wording updated in the local speech draft. Review it before sending.");
+    } catch (error: unknown) {
+      setDraftError({
+        draftId,
+        message: errorText(error, "That wording suggestion could not be applied."),
+      });
+    } finally {
+      setDraftBusyId(null);
+    }
+  };
+
+  const handleCombineDraft = async (draft: SpeechDraft) => {
+    if (draftBusyId) {
+      return;
+    }
+    const current = snapshotRef.current;
+    setDraftBusyId(draft.id);
+    setDraftError(null);
+    try {
+      const next = await invoke<SessionSnapshot>("clear_speech_draft", {
+        sessionId: current.sessionId,
+        draftId: draft.id,
+        baseRevision: current.revision,
+      });
+      applySnapshot(next);
+      setDraft((typed) => {
+        const trimmedTyped = typed.trim();
+        return trimmedTyped.length > 0 ? `${draft.text}\n${typed}` : draft.text;
+      });
+      if (editingDraftId === draft.id) {
+        closeDraftEditor();
+      }
+      setComposerNotice(
+        "Speech draft combined into the typed composer. Nothing is sent until you press Send.",
+      );
+      window.setTimeout(() => composerRef.current?.focus(), 0);
+    } catch (error: unknown) {
+      setDraftError({
+        draftId: draft.id,
+        message: errorText(error, "The speech draft could not be combined with typed text."),
+      });
+    } finally {
+      setDraftBusyId(null);
+    }
+  };
+
+  const handleSendDraft = (draft: SpeechDraft) => {
+    void submitQuestion(draft.text, false, draft.id);
+  };
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -1178,6 +1578,20 @@ export function SessionWorkspace({
       : snapshot.questions;
   const hiddenQuestionCount = snapshot.questions.length - visibleQuestions.length;
 
+  const listening = snapshot.listening;
+  const listeningActive = currentListeningActive;
+  let startListeningDisabledReason: string | null = null;
+  if (listening.manualMode) {
+    startListeningDisabledReason =
+      "Manual chat was selected for this session; listening is unavailable.";
+  } else if (!listening.deepgramConfigured) {
+    startListeningDisabledReason =
+      "No Deepgram key is saved for this profile. End the session and add one to use listening.";
+  } else if (!listening.selectedSourceId) {
+    startListeningDisabledReason =
+      "Choose a call application or output device in Context & settings before starting listening.";
+  }
+
   const activeLookup = findActiveAttempt(snapshot);
   const activeAttempt = activeLookup?.attempt ?? null;
   const lastAttempt = findLastAttempt(snapshot);
@@ -1236,6 +1650,55 @@ export function SessionWorkspace({
             {statusText}
           </span>
         </div>
+        <div className="session-listening" role="group" aria-label="Listening controls">
+          <div className="listening-status" role="status">
+            <span
+              className={`listening-indicator is-${listening.state}`}
+              aria-hidden="true"
+            />
+            <span className="listening-state">{listeningStateLabel(listening.state)}</span>
+            <span className="listening-source">
+              {listening.source ? listening.source.name : "No audio source selected"}
+            </span>
+            <span
+              className="audio-level"
+              role="meter"
+              aria-label="Audio input level"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(listening.audioLevel * 100)}
+            >
+              <span
+                className="audio-level-fill"
+                style={{ width: `${Math.round(listening.audioLevel * 100)}%` }}
+              />
+            </span>
+          </div>
+          {listeningActive ? (
+            <button
+              type="button"
+              className="secondary-button listening-button is-stop"
+              disabled={ending}
+              onClick={() => {
+                void handleStopListening();
+              }}
+            >
+              {listeningActionBusy ? "Stopping..." : "Stop listening"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="primary-button listening-button"
+              disabled={ending || listeningActionBusy || startListeningDisabledReason !== null}
+              title={startListeningDisabledReason ?? "Start Deepgram transcription into manual review"}
+              onClick={() => {
+                void handleStartListening();
+              }}
+            >
+              {listeningActionBusy ? "Starting..." : "Start listening"}
+            </button>
+          )}
+        </div>
         <button
           type="button"
           className="secondary-button session-end-button"
@@ -1248,6 +1711,12 @@ export function SessionWorkspace({
         </button>
       </header>
 
+      {startListeningDisabledReason && !listeningActive ? (
+        <p className="listening-header-note" role="note">
+          {startListeningDisabledReason}
+        </p>
+      ) : null}
+
       <details className="session-context-panel">
         <summary>Context &amp; settings</summary>
         <div className="session-context-body">
@@ -1256,6 +1725,144 @@ export function SessionWorkspace({
             <strong>{scopeLabel(snapshot.contextScope)}</strong> · Spoken language:{" "}
             <strong>{snapshot.spokenLanguage}</strong>
           </p>
+          <div className="session-setting-block audio-source-block">
+            <span className="field-label">Audio source for listening</span>
+            <p className="setup-note">
+              Choose a call application to capture with native process loopback, or explicitly
+              choose an output device for shared-mode system loopback. The microphone is never
+              used, and playback stays audible. Browser capture can include several tabs; system
+              output can include music, notifications, echoes, or other calls. Headphones are
+              recommended.
+            </p>
+            <p className="setup-note">
+              While listening is active, Deepgram receives audio from the selected source plus
+              the chosen language settings. The reviewed résumé, job description, and local
+              glossary are never sent to Deepgram. Transcripts stay in manual review.
+            </p>
+            {sourceCatalogLoading ? (
+              <p className="setup-note" role="status">
+                Loading audio sources…
+              </p>
+            ) : null}
+            {sourceCatalogError ? (
+              <p className="form-error" role="alert">
+                {sourceCatalogError}
+              </p>
+            ) : null}
+            {sourceCatalog ? (
+              <>
+                {!sourceCatalog.processCaptureSupported && sourceCatalog.processCaptureReason ? (
+                  <p className="setup-note" role="note">
+                    Per-app capture unavailable: {sourceCatalog.processCaptureReason}
+                  </p>
+                ) : null}
+                {!sourceCatalog.outputCaptureSupported && sourceCatalog.outputCaptureReason ? (
+                  <p className="setup-note" role="note">
+                    Output device capture unavailable: {sourceCatalog.outputCaptureReason}
+                  </p>
+                ) : null}
+                <div className="audio-source-list" role="radiogroup" aria-label="Call applications">
+                  <span className="audio-source-list-title">Call applications</span>
+                  {sourceCatalog.apps.length === 0 ? (
+                    <p className="setup-note">
+                      {sourceCatalog.processCaptureSupported
+                        ? "No running windowed applications are available."
+                        : "Per-app capture is disabled on this system."}
+                    </p>
+                  ) : (
+                    sourceCatalog.apps.map((source) => {
+                      const selected = listening.selectedSourceId === source.id;
+                      const disabled =
+                        !sourceCatalog.processCaptureSupported ||
+                        listeningActive ||
+                        sourceSelectingId !== null;
+                      return (
+                        <button
+                          key={source.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          className={`audio-source-option${selected ? " is-selected" : ""}`}
+                          disabled={disabled}
+                          onClick={() => {
+                            void handleSelectAudioSource(source.id);
+                          }}
+                        >
+                          <span className="audio-source-name">
+                            {source.name}
+                            {source.isCallApp ? (
+                              <span className="audio-source-badge">Call app</span>
+                            ) : null}
+                          </span>
+                          {source.detail ? (
+                            <span className="audio-source-detail">{source.detail}</span>
+                          ) : null}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+                <div className="audio-source-list" role="radiogroup" aria-label="Output devices">
+                  <span className="audio-source-list-title">Output devices</span>
+                  {sourceCatalog.devices.length === 0 ? (
+                    <p className="setup-note">No active output devices are available.</p>
+                  ) : (
+                    sourceCatalog.devices.map((source) => {
+                      const selected = listening.selectedSourceId === source.id;
+                      const disabled =
+                        !sourceCatalog.outputCaptureSupported ||
+                        listeningActive ||
+                        sourceSelectingId !== null;
+                      return (
+                        <button
+                          key={source.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          className={`audio-source-option${selected ? " is-selected" : ""}`}
+                          disabled={disabled}
+                          onClick={() => {
+                            void handleSelectAudioSource(source.id);
+                          }}
+                        >
+                          <span className="audio-source-name">{source.name}</span>
+                          {source.detail ? (
+                            <span className="audio-source-detail">{source.detail}</span>
+                          ) : null}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+                {listeningActive ? (
+                  <p className="setup-note">
+                    Stop listening before changing the audio source.
+                  </p>
+                ) : null}
+              </>
+            ) : null}
+            <button
+              type="button"
+              className="text-button"
+              disabled={sourceCatalogLoading || sourceSelectingId !== null}
+              onClick={() => {
+                setSourceCatalogLoading(true);
+                setSourceCatalogError(null);
+                void invoke<AudioSourceCatalog>("list_audio_sources")
+                  .then((catalog) => {
+                    setSourceCatalog(catalog);
+                  })
+                  .catch(() => {
+                    setSourceCatalogError("The audio source list could not be loaded.");
+                  })
+                  .finally(() => {
+                    setSourceCatalogLoading(false);
+                  });
+              }}
+            >
+              Refresh audio sources
+            </button>
+          </div>
           <div className="session-context-row">
             <span className="setup-note">
               Model: <strong>{snapshot.model.name}</strong> ({snapshot.model.id})
@@ -1474,8 +2081,9 @@ export function SessionWorkspace({
           <div className="session-column">
             {snapshot.questions.length === 0 ? (
               <p className="session-empty">
-                Manual chat is active. Type a question and press Enter. No microphone or
-                listening is active in this phase.
+                The session is active with listening off. Type a question and press Enter, or
+                choose an audio source in Context &amp; settings and start listening for manual
+                review transcripts. The microphone is never used.
               </p>
             ) : null}
             {hiddenQuestionCount > 0 ? (
@@ -1803,6 +2411,251 @@ export function SessionWorkspace({
           </button>
         ) : null}
       </div>
+
+      <section className="speech-review-panel" aria-label="Speech transcript manual review">
+        <div className="speech-review-head">
+          <span className="reading-label">Speech transcripts · manual review</span>
+          <span className="speech-review-note">
+            Transcripts stay here for review. Nothing is sent automatically; use Send, Edit,
+            Clear, or Combine with typed text.
+          </span>
+        </div>
+        {listening.gap ? (
+          <p className="listening-gap-notice" role="status">
+            Audio gap marked: some speech may be missing, and fragments are not joined across a
+            gap.
+          </p>
+        ) : null}
+        {listening.state === "starting" ? (
+          <p className="setup-note" role="status">
+            Connecting to Deepgram and waiting for the selected audio source…
+          </p>
+        ) : null}
+        {listening.state === "reconnecting" ? (
+          <p className="setup-note" role="status">
+            Reconnecting to Deepgram. Unfinished speech was held for manual review and audio is
+            not replayed.
+          </p>
+        ) : null}
+        {listening.state === "listening" && !listening.liveTurn ? (
+          <p className="setup-note" role="status">
+            Listening to {listening.source?.name ?? "the selected source"}… waiting for speech.
+          </p>
+        ) : null}
+        {listening.error ? (
+          <div className="listening-error" role="alert">
+            <span>{listening.error.message}</span>
+            {listening.error.retryable &&
+            !listeningActive &&
+            !listening.manualMode &&
+            listening.deepgramConfigured &&
+            listening.selectedSourceId ? (
+              <button
+                type="button"
+                className="text-button"
+                disabled={listeningActionBusy}
+                onClick={() => {
+                  void handleStartListening();
+                }}
+              >
+                Retry listening
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {listening.liveTurn ? (
+          <div className="speech-live-turn" role="status">
+            <div className="speech-live-head">
+              <span className="reading-label">Live transcript</span>
+              <span className="speech-draft-meta">
+                Turn {listening.liveTurn.turnIndex + 1} · interim · manual review
+              </span>
+            </div>
+            <p className="speech-live-text">
+              {listening.liveTurn.transcript.trim().length > 0
+                ? listening.liveTurn.transcript
+                : "Waiting for words…"}
+            </p>
+          </div>
+        ) : null}
+        {listening.drafts.length === 0 &&
+        !listening.liveTurn &&
+        listening.state === "off" &&
+        !listening.error ? (
+          <p className="setup-note">
+            Listening is off. Start listening to create speech drafts for manual review.
+          </p>
+        ) : null}
+        {listening.drafts.map((draft) => {
+          const isEditing = editingDraftId === draft.id;
+          const busy = draftBusyId === draft.id;
+          const segments = draftTextSegments(draft.text, draft.suggestions);
+          return (
+            <article className="speech-draft" key={draft.id}>
+              <div className="speech-draft-head">
+                <span className="reading-label">
+                  {draft.id} · {speechDraftOriginLabel(draft.origin)}
+                </span>
+                <span className="speech-draft-badges">
+                  {draft.edited ? <span className="attempt-badge">Edited</span> : null}
+                  {draft.held ? <span className="attempt-badge">Held for review</span> : null}
+                  {draft.gap ? <span className="attempt-badge">Audio gap</span> : null}
+                </span>
+              </div>
+              {isEditing ? (
+                <form
+                  className="speech-draft-editor"
+                  data-escape-owner
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void handleSaveDraft(draft.id);
+                  }}
+                >
+                  <textarea
+                    className="text-input speech-draft-input"
+                    value={draftEditText}
+                    rows={3}
+                    aria-label={`Edit speech draft ${draft.id}`}
+                    disabled={busy}
+                    onChange={(event) => {
+                      setDraftEditText(event.currentTarget.value);
+                      setDraftError(null);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                        return;
+                      }
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        closeDraftEditor();
+                      }
+                    }}
+                  />
+                  <div className="speech-draft-actions">
+                    <button
+                      type="submit"
+                      className="primary-button primary-button-small"
+                      disabled={busy}
+                    >
+                      {busy ? "Saving..." : "Save"}
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={busy}
+                      onClick={closeDraftEditor}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  <p className="said-hint">
+                    Editing is local and sends no request. The edited draft stays out of requests
+                    until you press Send.
+                  </p>
+                </form>
+              ) : (
+                <>
+                  <p className="speech-draft-text">
+                    {segments.map((segment, index) =>
+                      segment.highlighted ? (
+                        <mark className="glossary-mark" key={index}>
+                          {segment.text}
+                        </mark>
+                      ) : (
+                        <span key={index}>{segment.text}</span>
+                      ),
+                    )}
+                  </p>
+                  {draft.held ? (
+                    <p className="setup-note">
+                      This speech was held for review so it can never become eligible
+                      automatically.
+                    </p>
+                  ) : null}
+                  {draft.suggestions.length > 0 ? (
+                    <div className="glossary-suggestions" aria-label="Wording suggestions">
+                      {draft.suggestions.map((suggestion) => (
+                        <div className="glossary-suggestion" key={suggestion.id}>
+                          <span className="glossary-suggestion-text">
+                            Heard &ldquo;{suggestion.heard}&rdquo;. {suggestion.reason}
+                          </span>
+                          <span className="glossary-alternatives">
+                            {suggestion.alternatives.map((alternative) => (
+                              <button
+                                key={alternative}
+                                type="button"
+                                className="secondary-button session-small-button"
+                                disabled={busy || draftBusyId !== null}
+                                onClick={() => {
+                                  void handleApplySuggestion(
+                                    draft.id,
+                                    suggestion.id,
+                                    alternative,
+                                  );
+                                }}
+                              >
+                                Use {alternative}
+                              </button>
+                            ))}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div className="speech-draft-actions">
+                    <button
+                      type="button"
+                      className="primary-button primary-button-small"
+                      disabled={
+                        sending || Boolean(snapshot.activeAttemptId) || draftBusyId !== null
+                      }
+                      onClick={() => {
+                        handleSendDraft(draft);
+                      }}
+                    >
+                      {draft.origin === "stopped" ? "Send this" : "Send"}
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={busy || draftBusyId !== null}
+                      onClick={() => openDraftEditor(draft)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={busy || draftBusyId !== null}
+                      onClick={() => {
+                        void handleClearDraft(draft.id);
+                      }}
+                    >
+                      {draft.origin === "stopped" ? "Discard" : "Clear"}
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={busy || draftBusyId !== null || sending}
+                      onClick={() => {
+                        void handleCombineDraft(draft);
+                      }}
+                    >
+                      Combine with typed text
+                    </button>
+                  </div>
+                </>
+              )}
+              {draftError && draftError.draftId === draft.id ? (
+                <p className="form-error" role="alert">
+                  {draftError.message}
+                </p>
+              ) : null}
+            </article>
+          );
+        })}
+      </section>
 
       <div
         className="composer"
@@ -2154,7 +3007,12 @@ export function SessionWorkspace({
                   className="secondary-button"
                   onClick={() => {
                     setActivePrompt(null);
-                    void submitQuestion(draft.trim(), true);
+                    const pendingDraft = pendingSpeechDraftRef.current;
+                    if (pendingDraft) {
+                      void submitQuestion(pendingDraft.text, true, pendingDraft.id);
+                    } else {
+                      void submitQuestion(draft.trim(), true);
+                    }
                   }}
                 >
                   Stay in Problem only
@@ -2406,9 +3264,11 @@ export function SessionWorkspace({
           <div className="session-paused-card">
             <h2 id="session-paused-title">Session paused</h2>
             <p className="setup-note">
-              The window was hidden or the computer was locked or asleep. Active answers were
-              canceled; text, drafts and interrupted answers stay only in RAM. Resume explicitly
-              to continue. No missed speech is replayed and no answer restarts automatically.
+              The window was hidden or the computer was locked or asleep. Listening was stopped,
+              active answers were canceled, and captions or audio are not replayed; text, speech
+              drafts and interrupted answers stay only in RAM. Resume explicitly to continue.
+              No missed speech is replayed, no answer restarts automatically, and listening stays
+              off until you start it again.
             </p>
             <button
               type="button"

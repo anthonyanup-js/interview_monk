@@ -17,7 +17,11 @@ use crate::catalog::{AnswerProvider, ModelInfo};
 use crate::context::{
     self, BuiltContext, ContextError, ContextSource, DispatchQuestion, TRUSTED_ANSWER_INSTRUCTIONS,
 };
-use crate::interview::{ContextScope, InterviewType, ProjectDetail, ProjectSummary};
+use crate::glossary::Glossary;
+use crate::interview::{
+    ContextScope, InterviewType, ProjectDetail, ProjectSummary, TranscriptionLanguageConfig,
+};
+use crate::listening::{self, ListeningSnapshot, ListeningState};
 use crate::setup;
 use crate::state::AppState;
 use crate::vault;
@@ -126,6 +130,7 @@ pub enum LocalNoticeKind {
 #[serde(rename_all = "snake_case")]
 pub enum RecordSource {
     TypedMessage,
+    SpeechDraft,
     ISaidNote,
     ProjectCorrection,
 }
@@ -314,7 +319,10 @@ pub struct Session {
     pub credential_revision: u64,
     pub interview_type: InterviewType,
     pub context_scope: ContextScope,
+    pub transcription_language: TranscriptionLanguageConfig,
     pub spoken_language: String,
+    pub glossary: Glossary,
+    pub listening: ListeningState,
     pub resume_text: Option<String>,
     pub jd_text: Option<String>,
     pub resume_index: Option<crate::interview::ResumeIndex>,
@@ -494,6 +502,7 @@ pub struct SessionSnapshot {
     pub grounding_conflict: Option<GroundingConflict>,
     pub memory: MemoryUsage,
     pub automation_held: bool,
+    pub listening: ListeningSnapshot,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -543,7 +552,7 @@ pub enum AnswerChannelEvent {
     },
 }
 
-fn lock_store(state: &AppState) -> std::sync::MutexGuard<'_, SessionStore> {
+pub(crate) fn lock_store(state: &AppState) -> std::sync::MutexGuard<'_, SessionStore> {
     state
         .session
         .lock()
@@ -557,7 +566,7 @@ fn lock_setup(state: &AppState) -> std::sync::MutexGuard<'_, setup::SetupState> 
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn session_mut<'a>(
+pub(crate) fn session_mut<'a>(
     store: &'a mut SessionStore,
     session_id: u64,
     base_revision: Option<u64>,
@@ -579,7 +588,7 @@ fn session_mut<'a>(
     Ok(session)
 }
 
-fn bump_revision(session: &mut Session) {
+pub(crate) fn bump_revision(session: &mut Session) {
     let next = session.revision.wrapping_add(1);
     session.revision = if next == 0 { 1 } else { next };
 }
@@ -721,6 +730,8 @@ pub fn compute_memory_usage(session: &Session) -> MemoryUsage {
             used = used.saturating_add(partial.text.len());
         }
     }
+    used = used.saturating_add(session.listening.memory_bytes());
+    used = used.saturating_add(session.glossary.suggestion_bytes());
     MemoryUsage {
         used_bytes: used,
         warn_bytes: SESSION_MEMORY_WARN_BYTES,
@@ -768,6 +779,7 @@ pub fn snapshot_of(session: &Session) -> SessionSnapshot {
         grounding_conflict,
         memory: compute_memory_usage(session),
         automation_held: session.automation_held,
+        listening: session.listening.snapshot(),
     }
 }
 
@@ -2113,10 +2125,13 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
         credential_revision: u64,
         interview_type: InterviewType,
         context_scope: ContextScope,
+        transcription_language: TranscriptionLanguageConfig,
         resume_text: String,
         jd_text: String,
         resume_index: crate::interview::ResumeIndex,
         selected_project_id: Option<String>,
+        manual_chat: bool,
+        deepgram_saved: bool,
     }
 
     let copy = {
@@ -2157,12 +2172,23 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
             credential_revision: setup.credential_revisions.for_provider(provider),
             interview_type: setup.interview.interview_type,
             context_scope: setup.interview.context_scope,
+            transcription_language: setup.interview.transcription_language.clone(),
             resume_text,
             jd_text: jd.text.clone(),
             resume_index: resume.index.clone(),
             selected_project_id,
+            manual_chat: setup.manual_chat,
+            deepgram_saved: setup.keys.deepgram,
         }
     };
+
+    let spoken_language = copy.transcription_language.display_label();
+    let glossary = Glossary::build(
+        copy.resume_text.as_str(),
+        copy.jd_text.as_str(),
+        Some(&copy.resume_index),
+    );
+    let deepgram_configured = copy.deepgram_saved && !copy.manual_chat;
 
     let mut store = lock_store(state);
     if store.active.is_some() {
@@ -2180,7 +2206,10 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
         credential_revision: copy.credential_revision,
         interview_type: copy.interview_type,
         context_scope: copy.context_scope,
-        spoken_language: crate::interview::FIXED_LANGUAGE.to_string(),
+        transcription_language: copy.transcription_language,
+        spoken_language,
+        glossary,
+        listening: ListeningState::new(deepgram_configured, copy.manual_chat),
         resume_text: Some(copy.resume_text),
         jd_text: Some(copy.jd_text),
         resume_index: Some(copy.resume_index),
@@ -2232,7 +2261,8 @@ pub fn end_session(state: &AppState, session_id: Option<u64>) -> Result<(), Stri
         }
         store.active.take()
     };
-    if let Some(session) = taken {
+    if let Some(mut session) = taken {
+        listening::shutdown_runtime(session.listening.runtime.take());
         if let Some(active) = &session.active_answer {
             let _ = active.cancel_tx.send(true);
         }
@@ -2293,10 +2323,9 @@ pub fn send_question(
     linked_code: Option<LinkedCodeRef>,
     base_revision: u64,
     allow_personal_in_problem_only: bool,
+    speech_draft_id: Option<String>,
     channel: Channel<AnswerChannelEvent>,
 ) -> Result<SendQuestionOutcome, String> {
-    let text = validate_question_text(&text)?;
-
     struct PendingQuestion {
         snapshot: SessionSnapshot,
         task: Option<PendingAnswerTask>,
@@ -2305,6 +2334,14 @@ pub fn send_question(
     let pending = {
         let mut store = lock_store(state);
         let session = session_mut(&mut store, session_id, Some(base_revision))?;
+        let text = match speech_draft_id.as_deref() {
+            Some(draft_id) => {
+                let draft_text = listening::draft_text(session, draft_id)
+                    .ok_or_else(|| "That speech draft is no longer available.".to_string())?;
+                validate_question_text(&draft_text)?
+            }
+            None => validate_question_text(&text)?,
+        };
         if session.active_answer.is_some() {
             return Err("Abort the current answer before sending another question.".to_string());
         }
@@ -2473,6 +2510,15 @@ pub fn send_question(
             ));
         }
 
+        let record_source = if speech_draft_id.is_some() {
+            RecordSource::SpeechDraft
+        } else {
+            RecordSource::TypedMessage
+        };
+        if let Some(draft_id) = speech_draft_id.as_deref() {
+            listening::remove_draft_for_submission(session, draft_id)?;
+        }
+
         session.next_question_seq = question_seq;
         session.next_attempt_seq = attempt_seq;
         session.next_record_seq = record_seq;
@@ -2490,7 +2536,7 @@ pub fn send_question(
             record_id: record_id.clone(),
             session_id,
             sequence: record_seq,
-            source: RecordSource::TypedMessage,
+            source: record_source,
             text: text.clone(),
             revision: 1,
             state: RecordState::Committed,

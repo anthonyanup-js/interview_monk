@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::catalog::{AnswerProvider, ModelInfo};
 use crate::interview::{
     self, ContextScope, InterviewSnapshot, InterviewState, InterviewType,
-    PreparedReviewedDocuments,
+    PreparedReviewedDocuments, TranscriptionLanguageConfig,
 };
 use crate::profile::{self, ReservationLookup};
 use crate::state::AppState;
@@ -475,6 +475,7 @@ pub fn set_interview_settings(
     state: &AppState,
     interview_type: InterviewType,
     context_scope: ContextScope,
+    transcription_language: TranscriptionLanguageConfig,
 ) -> Result<SetupSnapshot, String> {
     let mut setup = state
         .setup
@@ -483,7 +484,9 @@ pub fn set_interview_settings(
     if setup.profile.is_none() {
         return Err("Select a profile first.".to_string());
     }
-    setup.interview.set_settings(interview_type, context_scope);
+    setup
+        .interview
+        .set_settings(interview_type, context_scope, transcription_language)?;
     Ok(snapshot_of(&setup))
 }
 

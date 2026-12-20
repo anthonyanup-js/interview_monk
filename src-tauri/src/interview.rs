@@ -7,9 +7,160 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::ModelInfo;
 
 pub const MAX_REVIEWED_TEXT_BYTES: usize = 1024 * 1024;
-pub const FIXED_LANGUAGE: &str = "English";
+pub const DEFAULT_SPOKEN_LANGUAGE: &str = "English";
 const DEFAULT_RESPONSE_ALLOWANCE: u64 = 4096;
 const MIN_SAFETY_MARGIN: u64 = 512;
+
+pub const SUPPORTED_MULTILINGUAL_HINTS: &[(&str, &str)] = &[
+    ("af", "Afrikaans"),
+    ("ar", "Arabic"),
+    ("be", "Belarusian"),
+    ("bn", "Bengali"),
+    ("bs", "Bosnian"),
+    ("bg", "Bulgarian"),
+    ("ca", "Catalan"),
+    ("zh-HK", "Chinese (Cantonese, Traditional)"),
+    ("zh-CN", "Chinese (Mandarin, Simplified)"),
+    ("hr", "Croatian"),
+    ("cs", "Czech"),
+    ("da", "Danish"),
+    ("nl", "Dutch"),
+    ("en", "English"),
+    ("et", "Estonian"),
+    ("fi", "Finnish"),
+    ("nl-BE", "Flemish"),
+    ("fr", "French"),
+    ("gl", "Galician"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("gu", "Gujarati"),
+    ("he", "Hebrew"),
+    ("hi", "Hindi"),
+    ("hu", "Hungarian"),
+    ("id", "Indonesian"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("kn", "Kannada"),
+    ("ko", "Korean"),
+    ("lv", "Latvian"),
+    ("lt", "Lithuanian"),
+    ("mk", "Macedonian"),
+    ("ms", "Malay"),
+    ("mr", "Marathi"),
+    ("no", "Norwegian"),
+    ("fa", "Persian"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("ro", "Romanian"),
+    ("ru", "Russian"),
+    ("sr", "Serbian"),
+    ("sk", "Slovak"),
+    ("sl", "Slovenian"),
+    ("es", "Spanish"),
+    ("sv", "Swedish"),
+    ("tl", "Tagalog"),
+    ("ta", "Tamil"),
+    ("te", "Telugu"),
+    ("th", "Thai"),
+    ("tr", "Turkish"),
+    ("uk", "Ukrainian"),
+    ("vi", "Vietnamese"),
+    ("xh", "Xhosa"),
+    ("zu", "Zulu"),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptionModel {
+    #[default]
+    English,
+    Multilingual,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptionLanguageConfig {
+    pub model: TranscriptionModel,
+    #[serde(default)]
+    pub hints: Vec<String>,
+}
+
+impl TranscriptionLanguageConfig {
+    pub fn english() -> Self {
+        Self::default()
+    }
+
+    pub fn display_label(&self) -> String {
+        match self.model {
+            TranscriptionModel::English => DEFAULT_SPOKEN_LANGUAGE.to_string(),
+            TranscriptionModel::Multilingual => {
+                if self.hints.is_empty() {
+                    "Multilingual (auto-detect)".to_string()
+                } else {
+                    let names: Vec<String> = self
+                        .hints
+                        .iter()
+                        .map(|code| {
+                            SUPPORTED_MULTILINGUAL_HINTS
+                                .iter()
+                                .find(|(supported, _)| supported.eq_ignore_ascii_case(code.as_str()))
+                                .map(|(_, name)| (*name).to_string())
+                                .unwrap_or_else(|| code.clone())
+                        })
+                        .collect();
+                    format!("Multilingual ({})", names.join(", "))
+                }
+            }
+        }
+    }
+
+    pub fn normalize(&self) -> Result<Self, String> {
+        match self.model {
+            TranscriptionModel::English => Ok(Self::english()),
+            TranscriptionModel::Multilingual => {
+                let mut normalized: Vec<String> = Vec::new();
+                for raw in &self.hints {
+                    let code = raw.trim();
+                    if code.is_empty() {
+                        continue;
+                    }
+                    let canonical = SUPPORTED_MULTILINGUAL_HINTS
+                        .iter()
+                        .find(|(supported, _)| supported.eq_ignore_ascii_case(code))
+                        .map(|(supported, _)| (*supported).to_string())
+                        .ok_or_else(|| {
+                            "That language hint is not supported by the multilingual transcription model."
+                                .to_string()
+                        })?;
+                    if !normalized.iter().any(|entry| entry == &canonical) {
+                        normalized.push(canonical);
+                    }
+                }
+                Ok(Self {
+                    model: TranscriptionModel::Multilingual,
+                    hints: normalized,
+                })
+            }
+        }
+    }
+
+    pub fn deepgram_url(&self) -> String {
+        let normalized = self.normalize().unwrap_or_default();
+        let base = "wss://api.deepgram.com/v2/listen?model=";
+        let tail = "&encoding=linear16&sample_rate=16000&eot_threshold=0.70&eager_eot_threshold=0.50&eot_timeout_ms=2200";
+        match normalized.model {
+            TranscriptionModel::English => format!("{base}flux-general-en{tail}"),
+            TranscriptionModel::Multilingual => {
+                let mut url = format!("{base}flux-general-multi{tail}");
+                for hint in &normalized.hints {
+                    url.push_str("&language_hint=");
+                    url.push_str(hint);
+                }
+                url
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +234,7 @@ pub struct PreparedReviewedDocuments {
 pub struct InterviewState {
     pub interview_type: InterviewType,
     pub context_scope: ContextScope,
+    pub transcription_language: TranscriptionLanguageConfig,
     pub resume: Option<ReviewedResume>,
     pub job_description: Option<ReviewedDocument>,
     pub selected_project_id: Option<String>,
@@ -93,6 +245,7 @@ impl Default for InterviewState {
         Self {
             interview_type: InterviewType::default(),
             context_scope: ContextScope::default(),
+            transcription_language: TranscriptionLanguageConfig::english(),
             resume: None,
             job_description: None,
             selected_project_id: None,
@@ -101,9 +254,17 @@ impl Default for InterviewState {
 }
 
 impl InterviewState {
-    pub fn set_settings(&mut self, interview_type: InterviewType, context_scope: ContextScope) {
+    pub fn set_settings(
+        &mut self,
+        interview_type: InterviewType,
+        context_scope: ContextScope,
+        transcription_language: TranscriptionLanguageConfig,
+    ) -> Result<(), String> {
+        let normalized = transcription_language.normalize()?;
         self.interview_type = interview_type;
         self.context_scope = context_scope;
+        self.transcription_language = normalized;
+        Ok(())
     }
 
     pub fn apply_prepared(&mut self, prepared: PreparedReviewedDocuments) {
@@ -265,6 +426,7 @@ pub struct ResumeIndexSummary {
 pub struct InterviewSnapshot {
     pub interview_type: InterviewType,
     pub language: String,
+    pub transcription: TranscriptionLanguageConfig,
     pub context_scope: ContextScope,
     pub resume: Option<ReviewedDocumentSummary>,
     pub job_description: Option<ReviewedDocumentSummary>,
@@ -294,7 +456,8 @@ pub fn snapshot(state: &InterviewState, model: Option<&ModelInfo>) -> InterviewS
     let fit = build_fit(state, model);
     InterviewSnapshot {
         interview_type: state.interview_type,
-        language: FIXED_LANGUAGE.to_string(),
+        language: state.transcription_language.display_label(),
+        transcription: state.transcription_language.clone(),
         context_scope: state.context_scope,
         resume,
         job_description,

@@ -1,11 +1,15 @@
 mod alpha;
 mod answer;
+mod audio;
 mod capture;
 mod catalog;
 mod commands;
 mod context;
+mod deepgram;
 mod documents;
+mod glossary;
 mod interview;
+mod listening;
 mod profile;
 mod session;
 mod setup;
@@ -185,6 +189,13 @@ pub fn run() {
             commands::set_gemini_thinking,
             commands::set_session_model,
             commands::widen_session_scope,
+            commands::list_audio_sources,
+            commands::select_listening_source,
+            commands::start_listening,
+            commands::stop_listening,
+            commands::edit_speech_draft,
+            commands::clear_speech_draft,
+            commands::apply_speech_correction,
             commands::quit_app
         ])
         .on_window_event(|window, event| {

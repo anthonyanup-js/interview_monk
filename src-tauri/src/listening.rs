@@ -1,0 +1,1604 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use futures_util::stream::SplitSink;
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::watch;
+use tokio::time::{sleep, Duration, Instant};
+use zeroize::Zeroizing;
+
+use crate::audio::{
+    self, AudioSourceSummary, CaptureControl, CaptureErrorKind, CaptureEvent, CaptureStartError,
+};
+use crate::deepgram::{self, DeepgramFailure, FailureKind, TurnEvent, TurnInfo};
+use crate::glossary::{self, GlossarySuggestion};
+use crate::interview::TranscriptionLanguageConfig;
+use crate::session::{
+    self, bump_revision, lock_store, session_mut, Session, SessionSnapshot, MAX_QUESTION_BYTES,
+};
+use crate::state::AppState;
+use crate::tray;
+use crate::vault::{self, CredentialService};
+
+const MAX_RECONNECT_RETRIES: usize = 4;
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+const PONG_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListeningStateKind {
+    Off,
+    Starting,
+    Listening,
+    Reconnecting,
+    Stopping,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechDraftOrigin {
+    FinalTurn,
+    Stopped,
+    Interrupted,
+    Gap,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechDraft {
+    pub id: String,
+    pub text: String,
+    pub origin: SpeechDraftOrigin,
+    pub edited: bool,
+    pub held: bool,
+    pub gap: bool,
+    pub suggestions: Vec<GlossarySuggestion>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSpeechTurn {
+    pub connection_generation: u64,
+    pub turn_index: u64,
+    pub event: String,
+    pub transcript: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListeningErrorCode {
+    MissingKey,
+    VaultError,
+    BadCredentials,
+    MissingAccess,
+    PaymentRequired,
+    RateLimited,
+    Rejected,
+    Network,
+    ConnectionTimeout,
+    ProviderUnavailable,
+    InvalidResponse,
+    RetryExhausted,
+    CaptureFailed,
+    PermissionDenied,
+    Unsupported,
+    SourceUnavailable,
+    SourceChanged,
+    Internal,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListeningErrorInfo {
+    pub code: ListeningErrorCode,
+    pub message: String,
+    pub retryable: bool,
+    pub retry_after_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListeningSnapshot {
+    pub state: ListeningStateKind,
+    pub desired: bool,
+    pub sequence: u64,
+    pub connection_generation: u64,
+    pub audio_level: f32,
+    pub source: Option<AudioSourceSummary>,
+    pub selected_source_id: Option<String>,
+    pub error: Option<ListeningErrorInfo>,
+    pub gap: bool,
+    pub deepgram_configured: bool,
+    pub manual_mode: bool,
+    pub live_turn: Option<LiveSpeechTurn>,
+    pub drafts: Vec<SpeechDraft>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListeningChangedPayload {
+    pub session_id: u64,
+    pub session_revision: u64,
+    pub listening: ListeningSnapshot,
+}
+
+pub struct ListeningRuntime {
+    pub session_id: u64,
+    pub generation: u64,
+    pub cancel_tx: watch::Sender<bool>,
+    pub audio_gate: Arc<AtomicBool>,
+    pub capture_control: Mutex<Option<Arc<CaptureControl>>>,
+}
+
+impl ListeningRuntime {
+    pub fn cancel(&self) {
+        let _ = self.cancel_tx.send(true);
+    }
+
+    pub fn subscribe_cancel(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+
+    pub fn set_capture(&self, control: Option<Arc<CaptureControl>>) {
+        let mut guard = self
+            .capture_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = control;
+    }
+
+    pub fn take_capture(&self) -> Option<Arc<CaptureControl>> {
+        let mut guard = self
+            .capture_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take()
+    }
+}
+
+pub struct ListeningState {
+    pub kind: ListeningStateKind,
+    pub desired: bool,
+    pub sequence: u64,
+    pub generation: u64,
+    pub connection_generation: u64,
+    pub audio_level: f32,
+    pub selected_source_id: Option<String>,
+    pub selected_source: Option<AudioSourceSummary>,
+    pub error: Option<ListeningErrorInfo>,
+    pub gap: bool,
+    pub deepgram_configured: bool,
+    pub manual_mode: bool,
+    pub live_turn: Option<LiveSpeechTurn>,
+    pub drafts: Vec<SpeechDraft>,
+    pub next_draft_seq: u64,
+    pub last_sequence_id: Option<u64>,
+    pub committed_turns: HashSet<(u64, u64)>,
+    pub runtime: Option<Arc<ListeningRuntime>>,
+}
+
+impl ListeningState {
+    pub fn new(deepgram_configured: bool, manual_mode: bool) -> Self {
+        Self {
+            kind: ListeningStateKind::Off,
+            desired: false,
+            sequence: 0,
+            generation: 0,
+            connection_generation: 0,
+            audio_level: 0.0,
+            selected_source_id: None,
+            selected_source: None,
+            error: None,
+            gap: false,
+            deepgram_configured,
+            manual_mode,
+            live_turn: None,
+            drafts: Vec::new(),
+            next_draft_seq: 0,
+            last_sequence_id: None,
+            committed_turns: HashSet::new(),
+            runtime: None,
+        }
+    }
+
+    pub fn touch(&mut self) {
+        let next = self.sequence.wrapping_add(1).max(1);
+        self.sequence = next;
+    }
+
+    pub fn snapshot(&self) -> ListeningSnapshot {
+        ListeningSnapshot {
+            state: self.kind,
+            desired: self.desired,
+            sequence: self.sequence,
+            connection_generation: self.connection_generation,
+            audio_level: self.audio_level,
+            source: self.selected_source.clone(),
+            selected_source_id: self.selected_source_id.clone(),
+            error: self.error.clone(),
+            gap: self.gap,
+            deepgram_configured: self.deepgram_configured,
+            manual_mode: self.manual_mode,
+            live_turn: self.live_turn.clone(),
+            drafts: self.drafts.clone(),
+        }
+    }
+
+    pub fn active_for_stop(&self) -> bool {
+        self.desired
+            || matches!(
+                self.kind,
+                ListeningStateKind::Starting
+                    | ListeningStateKind::Listening
+                    | ListeningStateKind::Reconnecting
+                    | ListeningStateKind::Stopping
+            )
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        let mut total = 0usize;
+        if let Some(live) = &self.live_turn {
+            total = total.saturating_add(live.transcript.len());
+        }
+        for draft in &self.drafts {
+            total = total.saturating_add(draft.text.len());
+            for suggestion in &draft.suggestions {
+                total = total.saturating_add(suggestion.heard.len());
+                total = total.saturating_add(suggestion.reason.len());
+                for alternative in &suggestion.alternatives {
+                    total = total.saturating_add(alternative.len());
+                }
+            }
+        }
+        total
+    }
+}
+
+fn emit_listening(app: &AppHandle, payload: ListeningChangedPayload) {
+    let active = payload.listening.active_for_stop();
+    tray::set_stop_listening_enabled(app, active);
+    let _ = app.emit("listening-changed", payload);
+}
+
+fn build_payload(session: &Session) -> ListeningChangedPayload {
+    ListeningChangedPayload {
+        session_id: session.id,
+        session_revision: session.revision,
+        listening: session.listening.snapshot(),
+    }
+}
+
+fn add_draft(
+    session: &mut Session,
+    text: &str,
+    origin: SpeechDraftOrigin,
+    held: bool,
+    gap: bool,
+) -> Option<String> {
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if session::compute_memory_usage(session)
+        .used_bytes
+        .saturating_add(cleaned.len())
+        > session::SESSION_MEMORY_LIMIT_BYTES
+    {
+        return None;
+    }
+    let next = session.listening.next_draft_seq.wrapping_add(1).max(1);
+    session.listening.next_draft_seq = next;
+    let draft_id = format!("S{next}");
+    let suggestions = glossary::suggestions_for(cleaned, &session.glossary);
+    session.listening.drafts.push(SpeechDraft {
+        id: draft_id.clone(),
+        text: cleaned.to_string(),
+        origin,
+        edited: false,
+        held,
+        gap,
+        suggestions,
+    });
+    Some(draft_id)
+}
+
+fn hold_live_turn(
+    session: &mut Session,
+    origin: SpeechDraftOrigin,
+    held: bool,
+    gap: bool,
+) -> Option<String> {
+    let transcript = session.listening.live_turn.as_ref()?.transcript.clone();
+    if transcript.trim().is_empty() {
+        session.listening.live_turn = None;
+        return None;
+    }
+    let draft_id = add_draft(session, transcript.as_str(), origin, held, gap)?;
+    session.listening.live_turn = None;
+    Some(draft_id)
+}
+
+fn refresh_draft_suggestions(session: &mut Session, draft_index: usize) {
+    let text = session.listening.drafts[draft_index].text.clone();
+    let suggestions = glossary::suggestions_for(text.as_str(), &session.glossary);
+    session.listening.drafts[draft_index].suggestions = suggestions;
+}
+
+pub fn handle_turn_info(
+    app: &AppHandle,
+    session_id: u64,
+    generation: u64,
+    connection_generation: u64,
+    turn: TurnInfo,
+) {
+    let payload = {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(state.inner());
+        let Some(session) = store.active.as_mut() else {
+            return;
+        };
+        if session.id != session_id
+            || session.listening.generation != generation
+            || session.listening.connection_generation != connection_generation
+            || !session.listening.desired
+            || session.listening.kind != ListeningStateKind::Listening
+        {
+            return;
+        }
+        if let Some(sequence_id) = turn.sequence_id {
+            if let Some(previous) = session.listening.last_sequence_id {
+                if sequence_id <= previous {
+                    return;
+                }
+            }
+            session.listening.last_sequence_id = Some(sequence_id);
+        }
+        match turn.event {
+            TurnEvent::EndOfTurn => {
+                let key = (connection_generation, turn.turn_index);
+                if session.listening.committed_turns.contains(&key) {
+                    return;
+                }
+                session.listening.committed_turns.insert(key);
+                let had_live = session.listening.live_turn.take();
+                if had_live
+                    .as_ref()
+                    .map(|live| {
+                        live.connection_generation != connection_generation
+                            || live.turn_index != turn.turn_index
+                    })
+                    .unwrap_or(false)
+                {
+                    if let Some(live) = had_live {
+                        add_draft(
+                            session,
+                            live.transcript.as_str(),
+                            SpeechDraftOrigin::Interrupted,
+                            true,
+                            false,
+                        );
+                    }
+                }
+                add_draft(
+                    session,
+                    turn.transcript.as_str(),
+                    SpeechDraftOrigin::FinalTurn,
+                    false,
+                    false,
+                );
+                bump_revision(session);
+                session.listening.touch();
+                build_payload(session)
+            }
+            TurnEvent::Update
+            | TurnEvent::StartOfTurn
+            | TurnEvent::EagerEndOfTurn
+            | TurnEvent::TurnResumed => {
+                let replaced = session
+                    .listening
+                    .live_turn
+                    .as_ref()
+                    .map(|live| {
+                        live.connection_generation != connection_generation
+                            || live.turn_index != turn.turn_index
+                    })
+                    .unwrap_or(false);
+                if replaced {
+                    if let Some(live) = session.listening.live_turn.take() {
+                        if !live.transcript.trim().is_empty() {
+                            add_draft(
+                                session,
+                                live.transcript.as_str(),
+                                SpeechDraftOrigin::Interrupted,
+                                true,
+                                false,
+                            );
+                            bump_revision(session);
+                        }
+                    }
+                }
+                session.listening.live_turn = Some(LiveSpeechTurn {
+                    connection_generation,
+                    turn_index: turn.turn_index,
+                    event: turn.event.as_str().to_string(),
+                    transcript: turn.transcript,
+                });
+                session.listening.touch();
+                build_payload(session)
+            }
+        }
+    };
+    emit_listening(app, payload);
+}
+
+fn update_level(
+    app: &AppHandle,
+    session_id: u64,
+    generation: u64,
+    connection_generation: u64,
+    level: f32,
+) {
+    let payload = {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(state.inner());
+        let Some(session) = store.active.as_mut() else {
+            return;
+        };
+        if session.id != session_id
+            || session.listening.generation != generation
+            || session.listening.connection_generation != connection_generation
+            || !session.listening.desired
+            || session.listening.kind != ListeningStateKind::Listening
+        {
+            return;
+        }
+        session.listening.audio_level = level.clamp(0.0, 1.0);
+        session.listening.touch();
+        build_payload(session)
+    };
+    emit_listening(app, payload);
+}
+
+fn begin_connection(
+    app: &AppHandle,
+    session_id: u64,
+    generation: u64,
+) -> Option<u64> {
+    let state = app.state::<AppState>();
+    let mut store = lock_store(state.inner());
+    let session = store.active.as_mut()?;
+    if session.id != session_id
+        || session.listening.generation != generation
+        || !session.listening.desired
+        || !matches!(
+            session.listening.kind,
+            ListeningStateKind::Starting | ListeningStateKind::Reconnecting
+        )
+    {
+        return None;
+    }
+    let next = session
+        .listening
+        .connection_generation
+        .wrapping_add(1)
+        .max(1);
+    session.listening.connection_generation = next;
+    session.listening.last_sequence_id = None;
+    session.listening.live_turn = None;
+    session.listening.audio_level = 0.0;
+    session.listening.touch();
+    Some(next)
+}
+
+fn mark_listening(
+    app: &AppHandle,
+    session_id: u64,
+    generation: u64,
+    connection_generation: u64,
+) -> bool {
+    let payload = {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(state.inner());
+        let Some(session) = store.active.as_mut() else {
+            return false;
+        };
+        if session.id != session_id
+            || session.listening.generation != generation
+            || session.listening.connection_generation != connection_generation
+            || !session.listening.desired
+        {
+            return false;
+        }
+        session.listening.kind = ListeningStateKind::Listening;
+        session.listening.error = None;
+        session.listening.audio_level = 0.0;
+        session.listening.touch();
+        build_payload(session)
+    };
+    emit_listening(app, payload);
+    true
+}
+
+fn on_retry_scheduled(
+    app: &AppHandle,
+    session_id: u64,
+    generation: u64,
+    retire_connection: Option<u64>,
+    code: ListeningErrorCode,
+    message: String,
+    retry_after_ms: Option<u64>,
+) {
+    let payload = {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(state.inner());
+        let Some(session) = store.active.as_mut() else {
+            return;
+        };
+        if session.id != session_id
+            || session.listening.generation != generation
+            || !session.listening.desired
+        {
+            return;
+        }
+        if let Some(retired) = retire_connection {
+            if session.listening.connection_generation != retired {
+                return;
+            }
+            session.listening.connection_generation = session
+                .listening
+                .connection_generation
+                .wrapping_add(1)
+                .max(1);
+            session.listening.gap = true;
+            let held = hold_live_turn(session, SpeechDraftOrigin::Gap, true, true);
+            if held.is_some() {
+                bump_revision(session);
+            }
+        }
+        session.listening.kind = ListeningStateKind::Reconnecting;
+        session.listening.audio_level = 0.0;
+        session.listening.error = Some(ListeningErrorInfo {
+            code,
+            message,
+            retryable: true,
+            retry_after_ms,
+        });
+        session.listening.touch();
+        build_payload(session)
+    };
+    emit_listening(app, payload);
+}
+
+fn finish_unavailable(
+    app: &AppHandle,
+    session_id: u64,
+    generation: u64,
+    code: ListeningErrorCode,
+    message: String,
+    retryable: bool,
+) {
+    finish_with_state(
+        app,
+        session_id,
+        generation,
+        ListeningStateKind::Unavailable,
+        Some(ListeningErrorInfo {
+            code,
+            message,
+            retryable,
+            retry_after_ms: None,
+        }),
+        SpeechDraftOrigin::Interrupted,
+    );
+}
+
+fn finish_retry_exhausted(
+    app: &AppHandle,
+    session_id: u64,
+    generation: u64,
+) {
+    finish_with_state(
+        app,
+        session_id,
+        generation,
+        ListeningStateKind::Off,
+        Some(ListeningErrorInfo {
+            code: ListeningErrorCode::RetryExhausted,
+            message: "Listening could not reconnect after several attempts. Check the network and audio source, then press Retry listening.".to_string(),
+            retryable: true,
+            retry_after_ms: None,
+        }),
+        SpeechDraftOrigin::Interrupted,
+    );
+}
+
+fn finish_with_state(
+    app: &AppHandle,
+    session_id: u64,
+    generation: u64,
+    kind: ListeningStateKind,
+    error: Option<ListeningErrorInfo>,
+    draft_origin: SpeechDraftOrigin,
+) {
+    let payload = {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(state.inner());
+        let Some(session) = store.active.as_mut() else {
+            return;
+        };
+        if session.id != session_id || session.listening.generation != generation {
+            return;
+        }
+        let was_gap = session.listening.gap;
+        let held = hold_live_turn(session, draft_origin, true, was_gap);
+        if held.is_some() {
+            bump_revision(session);
+        }
+        let clear_source = error
+            .as_ref()
+            .map(|entry| {
+                matches!(
+                    entry.code,
+                    ListeningErrorCode::SourceChanged | ListeningErrorCode::SourceUnavailable
+                )
+            })
+            .unwrap_or(false);
+        if clear_source {
+            session.listening.selected_source_id = None;
+            session.listening.selected_source = None;
+        }
+        session.listening.runtime = None;
+        session.listening.kind = kind;
+        session.listening.desired = false;
+        session.listening.audio_level = 0.0;
+        session.listening.error = error;
+        session.listening.touch();
+        build_payload(session)
+    };
+    emit_listening(app, payload);
+}
+
+fn failure_to_error(failure: &DeepgramFailure) -> (ListeningErrorCode, String, bool, Option<u64>) {
+    match failure.kind {
+        FailureKind::BadCredentials => (
+            ListeningErrorCode::BadCredentials,
+            "Deepgram rejected the saved key. End the session and check the saved Deepgram key.".to_string(),
+            false,
+            None,
+        ),
+        FailureKind::MissingAccess => (
+            ListeningErrorCode::MissingAccess,
+            "Deepgram did not allow access to live transcription with this key.".to_string(),
+            false,
+            None,
+        ),
+        FailureKind::PaymentRequired => (
+            ListeningErrorCode::PaymentRequired,
+            "Deepgram reported a billing or quota problem for this account.".to_string(),
+            false,
+            None,
+        ),
+        FailureKind::RateLimited => (
+            ListeningErrorCode::RateLimited,
+            "Deepgram is rate limiting the listening connection. Wait before retrying.".to_string(),
+            true,
+            failure.retry_after_ms,
+        ),
+        FailureKind::Rejected => (
+            ListeningErrorCode::Rejected,
+            "Deepgram rejected the listening configuration. Check the language selection and saved key.".to_string(),
+            false,
+            None,
+        ),
+        FailureKind::Network => (
+            ListeningErrorCode::Network,
+            "The Deepgram connection was lost or could not be reached.".to_string(),
+            true,
+            failure.retry_after_ms,
+        ),
+        FailureKind::Timeout => (
+            ListeningErrorCode::ConnectionTimeout,
+            "Deepgram did not respond within 5 seconds.".to_string(),
+            true,
+            failure.retry_after_ms,
+        ),
+        FailureKind::ProviderUnavailable => (
+            ListeningErrorCode::ProviderUnavailable,
+            "Deepgram is temporarily unavailable for live transcription.".to_string(),
+            true,
+            failure.retry_after_ms,
+        ),
+        FailureKind::InvalidResponse => (
+            ListeningErrorCode::InvalidResponse,
+            "Deepgram returned an invalid response for live transcription.".to_string(),
+            false,
+            None,
+        ),
+        FailureKind::Internal => (
+            ListeningErrorCode::Internal,
+            "The listening connection could not be created.".to_string(),
+            false,
+            None,
+        ),
+    }
+}
+
+fn retry_delay_ms(attempt: usize, server_guidance: Option<u64>) -> u64 {
+    let base = match attempt {
+        0 | 1 => 500,
+        2 => 1_000,
+        3 => 2_000,
+        _ => 4_000,
+    };
+    let jitter = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u64 % 200)
+        .unwrap_or(0);
+    let backoff = base + jitter;
+    match server_guidance {
+        Some(guidance) if guidance > backoff => guidance,
+        _ => backoff,
+    }
+}
+
+struct ListeningConfig {
+    session_id: u64,
+    generation: u64,
+    source_id: String,
+    app_id: String,
+    profile_key: String,
+    language: TranscriptionLanguageConfig,
+}
+
+pub fn start_listening(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: u64,
+) -> Result<ListeningSnapshot, String> {
+    let (runtime, cancel_rx, payload, config) = {
+        let mut store = lock_store(state);
+        let session = session_mut(&mut store, session_id, None)?;
+        if session.listening.manual_mode {
+            return Err("Listening is unavailable in a manual chat session.".to_string());
+        }
+        if !session.listening.deepgram_configured {
+            return Err("Save a Deepgram key before starting listening.".to_string());
+        }
+        if session.listening.active_for_stop() && session.listening.desired {
+            return Ok(session.listening.snapshot());
+        }
+        if session.listening.kind == ListeningStateKind::Stopping {
+            return Err("Wait for the previous audio source to finish stopping.".to_string());
+        }
+        if session.listening.runtime.is_some() {
+            return Err("Wait for the previous listening task to finish.".to_string());
+        }
+        let source_id = session
+            .listening
+            .selected_source_id
+            .clone()
+            .ok_or_else(|| "Choose a call app or output device before starting listening.".to_string())?;
+        let generation = session.listening.generation.wrapping_add(1).max(1);
+        session.listening.generation = generation;
+        session.listening.desired = true;
+        session.listening.kind = ListeningStateKind::Starting;
+        session.listening.audio_level = 0.0;
+        session.listening.error = None;
+        session.listening.gap = false;
+        session.listening.live_turn = None;
+        session.listening.last_sequence_id = None;
+        session.listening.touch();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let runtime = Arc::new(ListeningRuntime {
+            session_id,
+            generation,
+            cancel_tx,
+            audio_gate: Arc::new(AtomicBool::new(true)),
+            capture_control: Mutex::new(None),
+        });
+        session.listening.runtime = Some(runtime.clone());
+        let payload = build_payload(session);
+        let config = ListeningConfig {
+            session_id,
+            generation,
+            source_id,
+            app_id: state.app_id.clone(),
+            profile_key: session.profile_key.clone(),
+            language: session.transcription_language.clone(),
+        };
+        (runtime, cancel_rx, payload, config)
+    };
+    emit_listening(app, payload);
+    let app_for_task = app.clone();
+    tauri::async_runtime::spawn(async move {
+        run_listening_task(app_for_task, runtime, cancel_rx, config).await;
+    });
+    Ok(match lock_store(state).active.as_ref() {
+        Some(session) if session.id == session_id => session.listening.snapshot(),
+        _ => ListeningSnapshot {
+            state: ListeningStateKind::Starting,
+            desired: true,
+            sequence: 0,
+            connection_generation: 0,
+            audio_level: 0.0,
+            source: None,
+            selected_source_id: None,
+            error: None,
+            gap: false,
+            deepgram_configured: false,
+            manual_mode: false,
+            live_turn: None,
+            drafts: Vec::new(),
+        },
+    })
+}
+
+async fn stop_capture_joiner(control: Option<Arc<CaptureControl>>) {
+    if let Some(control) = control {
+        let _ = tauri::async_runtime::spawn_blocking(move || control.stop_and_join()).await;
+    }
+}
+
+pub async fn stop_listening_core(
+    app: &AppHandle,
+    session_id: Option<u64>,
+) -> Result<Option<ListeningSnapshot>, String> {
+    enum StopStart {
+        AlreadyInactive(ListeningSnapshot),
+        Stopping {
+            session_id: u64,
+            next_generation: u64,
+            runtime: Option<Arc<ListeningRuntime>>,
+            payload: ListeningChangedPayload,
+        },
+    }
+    let start = {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(state.inner());
+        let Some(session) = store.active.as_mut() else {
+            return Ok(None);
+        };
+        if let Some(expected) = session_id {
+            if session.id != expected {
+                return Err("The session changed before listening could be stopped.".to_string());
+            }
+        }
+        let target_id = session.id;
+        if session.listening.kind == ListeningStateKind::Stopping {
+            StopStart::AlreadyInactive(session.listening.snapshot())
+        } else if !session.listening.active_for_stop() && session.listening.runtime.is_none() {
+            StopStart::AlreadyInactive(session.listening.snapshot())
+        } else if !session.listening.desired && session.listening.kind == ListeningStateKind::Off {
+            StopStart::AlreadyInactive(session.listening.snapshot())
+        } else {
+            let next_generation = session.listening.generation.wrapping_add(1).max(1);
+            session.listening.generation = next_generation;
+            session.listening.desired = false;
+            session.listening.kind = ListeningStateKind::Stopping;
+            session.listening.connection_generation = session
+                .listening
+                .connection_generation
+                .wrapping_add(1)
+                .max(1);
+            session.listening.audio_level = 0.0;
+            session.listening.error = None;
+            let runtime = session.listening.runtime.take();
+            if let Some(runtime) = runtime.as_ref() {
+                runtime.audio_gate.store(false, Ordering::SeqCst);
+                runtime.cancel();
+            }
+            let held = hold_live_turn(session, SpeechDraftOrigin::Stopped, false, false);
+            if held.is_some() {
+                bump_revision(session);
+            }
+            session.listening.touch();
+            let payload = build_payload(session);
+            StopStart::Stopping {
+                session_id: target_id,
+                next_generation,
+                runtime,
+                payload,
+            }
+        }
+    };
+    match start {
+        StopStart::AlreadyInactive(snapshot) => Ok(Some(snapshot)),
+        StopStart::Stopping {
+            session_id,
+            next_generation,
+            runtime,
+            payload,
+        } => {
+            emit_listening(app, payload);
+            let control = runtime
+                .as_ref()
+                .and_then(|runtime| runtime.take_capture());
+            stop_capture_joiner(control).await;
+            let final_payload = {
+                let state = app.state::<AppState>();
+                let mut store = lock_store(state.inner());
+                let Some(session) = store.active.as_mut() else {
+                    return Ok(None);
+                };
+                if session.id != session_id || session.listening.generation != next_generation
+                {
+                    return Ok(Some(session.listening.snapshot()));
+                }
+                session.listening.kind = ListeningStateKind::Off;
+                session.listening.runtime = None;
+                session.listening.audio_level = 0.0;
+                session.listening.touch();
+                build_payload(session)
+            };
+            let snapshot = final_payload.listening.clone();
+            emit_listening(app, final_payload);
+            Ok(Some(snapshot))
+        }
+    }
+}
+
+pub fn shutdown_runtime(runtime: Option<Arc<ListeningRuntime>>) {
+    if let Some(runtime) = runtime {
+        runtime.audio_gate.store(false, Ordering::SeqCst);
+        runtime.cancel();
+        if let Some(control) = runtime.take_capture() {
+            control.stop_and_join();
+        }
+    }
+}
+
+pub fn active_session_id(app: &AppHandle) -> Option<u64> {
+    let state = app.state::<AppState>();
+    let store = lock_store(state.inner());
+    store.active.as_ref().map(|session| session.id)
+}
+
+pub fn request_stop_from_tray(app: &AppHandle) {
+    let Some(session_id) = active_session_id(app) else {
+        return;
+    };
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = stop_listening_core(&app_clone, Some(session_id)).await;
+    });
+}
+
+pub async fn select_listening_source(
+    app: &AppHandle,
+    session_id: u64,
+    source_id: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let store = lock_store(state.inner());
+        let session = store
+            .active
+            .as_ref()
+            .ok_or_else(|| "No active session.".to_string())?;
+        if session.id != session_id {
+            return Err("The session changed before the source could be selected.".to_string());
+        }
+        if session.revision != base_revision {
+            return Err(
+                "The session changed. Review the latest state and try again.".to_string(),
+            );
+        }
+        if session.listening.active_for_stop() {
+            return Err("Stop listening before changing the audio source.".to_string());
+        }
+    }
+    let source_id_for_lookup = source_id.clone();
+    let resolved = tauri::async_runtime::spawn_blocking(move || {
+        audio::resolve_source(source_id_for_lookup.as_str())
+    })
+    .await
+    .map_err(|_| "The audio source could not be checked.".to_string())?
+    .map_err(|error| error.message)?;
+    let (payload, snapshot) = {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(state.inner());
+        let session = session_mut(&mut store, session_id, Some(base_revision))?;
+        if session.listening.active_for_stop() {
+            return Err("Stop listening before changing the audio source.".to_string());
+        }
+        session.listening.selected_source_id = Some(source_id);
+        session.listening.selected_source = Some(resolved.summary.clone());
+        if session.listening.kind == ListeningStateKind::Unavailable {
+            session.listening.kind = ListeningStateKind::Off;
+            session.listening.error = None;
+        }
+        bump_revision(session);
+        session.listening.touch();
+        let snapshot = session::snapshot_of(session);
+        (build_payload(session), snapshot)
+    };
+    emit_listening(app, payload);
+    Ok(snapshot)
+}
+
+pub fn edit_speech_draft(
+    state: &AppState,
+    session_id: u64,
+    draft_id: String,
+    text: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Enter draft text or discard the draft.".to_string());
+    }
+    if trimmed.len() > MAX_QUESTION_BYTES {
+        return Err("Keep the speech draft within 32 KB; edit or discard it.".to_string());
+    }
+    let mut store = lock_store(state);
+    let session = session_mut(&mut store, session_id, Some(base_revision))?;
+    let index = session
+        .listening
+        .drafts
+        .iter()
+        .position(|draft| draft.id == draft_id)
+        .ok_or_else(|| "That speech draft is no longer available.".to_string())?;
+    session.listening.drafts[index].text = trimmed.to_string();
+    session.listening.drafts[index].edited = true;
+    refresh_draft_suggestions(session, index);
+    bump_revision(session);
+    session.listening.touch();
+    Ok(session::snapshot_of(session))
+}
+
+pub fn clear_speech_draft(
+    state: &AppState,
+    session_id: u64,
+    draft_id: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let mut store = lock_store(state);
+    let session = session_mut(&mut store, session_id, Some(base_revision))?;
+    let before = session.listening.drafts.len();
+    session
+        .listening
+        .drafts
+        .retain(|draft| draft.id != draft_id);
+    if session.listening.drafts.len() == before {
+        return Err("That speech draft is no longer available.".to_string());
+    }
+    bump_revision(session);
+    session.listening.touch();
+    Ok(session::snapshot_of(session))
+}
+
+pub fn apply_speech_correction(
+    state: &AppState,
+    session_id: u64,
+    draft_id: String,
+    suggestion_id: String,
+    replacement: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let mut store = lock_store(state);
+    let session = session_mut(&mut store, session_id, Some(base_revision))?;
+    let index = session
+        .listening
+        .drafts
+        .iter()
+        .position(|draft| draft.id == draft_id)
+        .ok_or_else(|| "That speech draft is no longer available.".to_string())?;
+    let current_text = session.listening.drafts[index].text.clone();
+    let updated = glossary::apply_suggestion(
+        current_text.as_str(),
+        suggestion_id.as_str(),
+        replacement.as_str(),
+        &session.glossary,
+    )?;
+    if updated.len() > MAX_QUESTION_BYTES {
+        return Err("Keep the speech draft within 32 KB; edit or discard it.".to_string());
+    }
+    session.listening.drafts[index].text = updated;
+    session.listening.drafts[index].edited = true;
+    refresh_draft_suggestions(session, index);
+    bump_revision(session);
+    session.listening.touch();
+    Ok(session::snapshot_of(session))
+}
+
+pub fn remove_draft_for_submission(
+    session: &mut Session,
+    draft_id: &str,
+) -> Result<(), String> {
+    let before = session.listening.drafts.len();
+    session
+        .listening
+        .drafts
+        .retain(|draft| draft.id != draft_id);
+    if session.listening.drafts.len() == before {
+        return Err("That speech draft is no longer available.".to_string());
+    }
+    session.listening.touch();
+    Ok(())
+}
+
+pub fn draft_text(session: &Session, draft_id: &str) -> Option<String> {
+    session
+        .listening
+        .drafts
+        .iter()
+        .find(|draft| draft.id == draft_id)
+        .map(|draft| draft.text.clone())
+}
+
+fn map_capture_error(error: &CaptureStartError) -> (ListeningErrorCode, bool) {
+    match error.kind {
+        CaptureErrorKind::Unsupported => (ListeningErrorCode::Unsupported, false),
+        CaptureErrorKind::PermissionDenied => (ListeningErrorCode::PermissionDenied, false),
+        CaptureErrorKind::SourceUnavailable => (ListeningErrorCode::SourceUnavailable, false),
+        CaptureErrorKind::Internal => (ListeningErrorCode::CaptureFailed, false),
+    }
+}
+
+async fn close_socket_best_effort(
+    writer: &mut SplitSink<deepgram::DeepgramSocket, tokio_tungstenite::tungstenite::Message>,
+) {
+    let _ = tokio::time::timeout(Duration::from_millis(400), async {
+        let _ = writer.send(deepgram::close_stream_message()).await;
+        let _ = writer.flush().await;
+    })
+    .await;
+}
+
+enum ConnectionEnd {
+    Cancelled,
+    SourceLost(String),
+    CaptureFatal(String),
+    Gap,
+    Transient {
+        code: ListeningErrorCode,
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
+    ServerFatal(DeepgramFailure),
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    loop {
+        if cancel_rx.changed().await.is_err() {
+            return;
+        }
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn run_listening_task(
+    app: AppHandle,
+    runtime: Arc<ListeningRuntime>,
+    mut cancel_rx: watch::Receiver<bool>,
+    config: ListeningConfig,
+) {
+    let session_id = config.session_id;
+    let generation = config.generation;
+    let key_result = {
+        let app_id = config.app_id.clone();
+        let profile_key = config.profile_key.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            vault::read_secret(&app_id, &profile_key, CredentialService::Deepgram)
+        })
+        .await
+    };
+    let api_key: Zeroizing<String> = match key_result {
+        Ok(Ok(Some(key))) => key,
+        Ok(Ok(None)) => {
+            finish_unavailable(
+                &app,
+                session_id,
+                generation,
+                ListeningErrorCode::MissingKey,
+                "No Deepgram key is saved for this profile. End the session and add one.".to_string(),
+                false,
+            );
+            return;
+        }
+        Ok(Err(_)) | Err(_) => {
+            finish_unavailable(
+                &app,
+                session_id,
+                generation,
+                ListeningErrorCode::VaultError,
+                "The saved Deepgram key could not be read from the credential vault.".to_string(),
+                false,
+            );
+            return;
+        }
+    };
+    let url = config.language.deepgram_url();
+    let mut retry_index = 0usize;
+
+    'outer: loop {
+        if *cancel_rx.borrow() || !runtime.audio_gate.load(Ordering::SeqCst) {
+            return;
+        }
+        let connect_result = {
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    return;
+                }
+                result = deepgram::connect(&url, &api_key) => result,
+            }
+        };
+        let socket = match connect_result {
+            Ok(socket) => socket,
+            Err(failure) => {
+                let (code, message, retryable, retry_after_ms) = failure_to_error(&failure);
+                if !retryable {
+                    finish_unavailable(&app, session_id, generation, code, message, false);
+                    return;
+                }
+                retry_index += 1;
+                if retry_index > MAX_RECONNECT_RETRIES {
+                    finish_retry_exhausted(&app, session_id, generation);
+                    return;
+                }
+                let delay = retry_delay_ms(retry_index, retry_after_ms);
+                on_retry_scheduled(
+                    &app,
+                    session_id,
+                    generation,
+                    None,
+                    code,
+                    message,
+                    Some(delay),
+                );
+                let cancelled = tokio::select! {
+                    _ = sleep(Duration::from_millis(delay)) => false,
+                    _ = wait_for_cancel(&mut cancel_rx) => true,
+                };
+                if cancelled || *cancel_rx.borrow() {
+                    return;
+                }
+                continue 'outer;
+            }
+        };
+        let source_id = config.source_id.clone();
+        let resolved = tauri::async_runtime::spawn_blocking(move || {
+            audio::resolve_source(source_id.as_str())
+        })
+        .await;
+        let source = match resolved {
+            Ok(Ok(source)) => source,
+            Ok(Err(error)) => {
+                let (code, retryable) = map_capture_error(&error);
+                let message = if code == ListeningErrorCode::SourceUnavailable {
+                    format!("{} Select an audio source and start listening again.", error.message)
+                } else {
+                    error.message
+                };
+                finish_unavailable(&app, session_id, generation, code, message, retryable);
+                return;
+            }
+            Err(_) => {
+                finish_unavailable(
+                    &app,
+                    session_id,
+                    generation,
+                    ListeningErrorCode::SourceUnavailable,
+                    "The selected audio source could not be checked. Choose another source.".to_string(),
+                    false,
+                );
+                return;
+            }
+        };
+
+        let capture_result = tauri::async_runtime::spawn_blocking(move || audio::start_capture(source)).await;
+        if *cancel_rx.borrow() || !runtime.audio_gate.load(Ordering::SeqCst) {
+            if let Ok(Ok(capture)) = capture_result {
+                runtime.take_capture();
+                stop_capture_joiner(Some(capture.control.clone())).await;
+            }
+            let _ = socket;
+            return;
+        }
+        let capture = match capture_result {
+            Ok(Ok(capture)) => capture,
+            Ok(Err(error)) => {
+                let (code, retryable) = map_capture_error(&error);
+                let message = error.message;
+                finish_unavailable(&app, session_id, generation, code, message, retryable);
+                return;
+            }
+            Err(_) => {
+                finish_unavailable(
+                    &app,
+                    session_id,
+                    generation,
+                    ListeningErrorCode::CaptureFailed,
+                    "The native audio capture worker could not start.".to_string(),
+                    false,
+                );
+                return;
+            }
+        };
+        runtime.set_capture(Some(capture.control.clone()));
+        let Some(connection_generation) = begin_connection(&app, session_id, generation) else {
+            runtime.take_capture();
+            stop_capture_joiner(Some(capture.control.clone())).await;
+            let _ = socket;
+            return;
+        };
+        if !mark_listening(&app, session_id, generation, connection_generation) {
+            runtime.take_capture();
+            stop_capture_joiner(Some(capture.control.clone())).await;
+            let _ = socket;
+            return;
+        }
+        let listening_started_at = Instant::now();
+
+        let (mut writer, mut reader) = socket.split();
+        let mut ping_interval = tokio::time::interval(PING_INTERVAL);
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let _ = ping_interval.tick().await;
+        let mut last_pong = Instant::now();
+        let mut last_level_emit = Instant::now();
+        let mut last_level_value = 0.0f32;
+        let mut capture_events = capture.events;
+
+        let end_reason = loop {
+            if *cancel_rx.borrow() || !runtime.audio_gate.load(Ordering::SeqCst) {
+                break ConnectionEnd::Cancelled;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    break ConnectionEnd::Cancelled;
+                }
+                _ = ping_interval.tick() => {
+                    if last_pong.elapsed() > PONG_TIMEOUT {
+                        break ConnectionEnd::Transient {
+                            code: ListeningErrorCode::Network,
+                            message: "The Deepgram connection stopped responding.".to_string(),
+                            retry_after_ms: None,
+                        };
+                    }
+                    let ping_sent = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        writer.send(tokio_tungstenite::tungstenite::Message::Ping(Vec::new().into())),
+                    )
+                    .await;
+                    if !matches!(ping_sent, Ok(Ok(()))) {
+                        break ConnectionEnd::Transient {
+                            code: ListeningErrorCode::Network,
+                            message: "The Deepgram connection was lost.".to_string(),
+                            retry_after_ms: None,
+                        };
+                    }
+                }
+                event = capture_events.recv() => {
+                    match event {
+                        Some(CaptureEvent::Chunk { pcm, level }) => {
+                            if !runtime.audio_gate.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            if last_level_emit.elapsed() >= Duration::from_millis(100)
+                                || (level - last_level_value).abs() >= 0.15
+                            {
+                                update_level(&app, session_id, generation, connection_generation, level);
+                                last_level_emit = Instant::now();
+                                last_level_value = level;
+                            }
+                            let audio_sent = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                writer.send(tokio_tungstenite::tungstenite::Message::Binary(pcm.into())),
+                            )
+                            .await;
+                            if !matches!(audio_sent, Ok(Ok(()))) {
+                                break ConnectionEnd::Transient {
+                                    code: ListeningErrorCode::Network,
+                                    message: "The Deepgram connection was lost while sending audio.".to_string(),
+                                    retry_after_ms: None,
+                                };
+                            }
+                        }
+                        Some(CaptureEvent::Gap) => {
+                            break ConnectionEnd::Gap;
+                        }
+                        Some(CaptureEvent::SourceLost { message }) => {
+                            break ConnectionEnd::SourceLost(message);
+                        }
+                        Some(CaptureEvent::Fatal { message }) => {
+                            break ConnectionEnd::CaptureFatal(message);
+                        }
+                        None => {
+                            break ConnectionEnd::Transient {
+                                code: ListeningErrorCode::Network,
+                                message: "Audio capture stopped unexpectedly.".to_string(),
+                                retry_after_ms: None,
+                            };
+                        }
+                    }
+                }
+                message = reader.next() => {
+                    match message {
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                            match deepgram::parse_server_message(text.as_str()) {
+                                deepgram::ParsedServerMessage::Connected => {
+                                    last_pong = Instant::now();
+                                }
+                                deepgram::ParsedServerMessage::Warning
+                                | deepgram::ParsedServerMessage::Ignore => {}
+                                deepgram::ParsedServerMessage::TurnInfo(turn) => {
+                                    handle_turn_info(
+                                        &app,
+                                        session_id,
+                                        generation,
+                                        connection_generation,
+                                        turn,
+                                    );
+                                }
+                                deepgram::ParsedServerMessage::Fatal(failure) => {
+                                    break ConnectionEnd::ServerFatal(failure);
+                                }
+                            }
+                        }
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_))) => {}
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => {
+                            last_pong = Instant::now();
+                        }
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => {
+                            last_pong = Instant::now();
+                        }
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
+                            break ConnectionEnd::Transient {
+                                code: ListeningErrorCode::Network,
+                                message: "The Deepgram connection closed unexpectedly.".to_string(),
+                                retry_after_ms: None,
+                            };
+                        }
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Frame(_))) => {}
+                        Some(Err(_)) | None => {
+                            break ConnectionEnd::Transient {
+                                code: ListeningErrorCode::Network,
+                                message: "The Deepgram connection was lost.".to_string(),
+                                retry_after_ms: None,
+                            };
+                        }
+                    }
+                }
+            }
+        };
+
+        runtime.take_capture();
+        stop_capture_joiner(Some(capture.control.clone())).await;
+        if listening_started_at.elapsed() >= Duration::from_secs(10) {
+            retry_index = 0;
+        }
+
+        match end_reason {
+            ConnectionEnd::Cancelled => {
+                close_socket_best_effort(&mut writer).await;
+                return;
+            }
+            ConnectionEnd::SourceLost(message) => {
+                close_socket_best_effort(&mut writer).await;
+                finish_unavailable(
+                    &app,
+                    session_id,
+                    generation,
+                    ListeningErrorCode::SourceChanged,
+                    message,
+                    false,
+                );
+                return;
+            }
+            ConnectionEnd::CaptureFatal(message) => {
+                close_socket_best_effort(&mut writer).await;
+                finish_unavailable(
+                    &app,
+                    session_id,
+                    generation,
+                    ListeningErrorCode::CaptureFailed,
+                    message,
+                    false,
+                );
+                return;
+            }
+            ConnectionEnd::ServerFatal(failure) => {
+                if !failure.retryable {
+                    close_socket_best_effort(&mut writer).await;
+                    let (code, message, _, _) = failure_to_error(&failure);
+                    finish_unavailable(&app, session_id, generation, code, message, false);
+                    return;
+                }
+                close_socket_best_effort(&mut writer).await;
+                retry_index += 1;
+                if retry_index > MAX_RECONNECT_RETRIES {
+                    finish_retry_exhausted(&app, session_id, generation);
+                    return;
+                }
+                let (code, message, _, retry_after_ms) = failure_to_error(&failure);
+                let delay = retry_delay_ms(retry_index, retry_after_ms);
+                on_retry_scheduled(
+                    &app,
+                    session_id,
+                    generation,
+                    Some(connection_generation),
+                    code,
+                    message,
+                    Some(delay),
+                );
+                let cancelled = tokio::select! {
+                    _ = sleep(Duration::from_millis(delay)) => false,
+                    _ = wait_for_cancel(&mut cancel_rx) => true,
+                };
+                if cancelled || *cancel_rx.borrow() {
+                    return;
+                }
+                continue 'outer;
+            }
+            ConnectionEnd::Gap => {
+                close_socket_best_effort(&mut writer).await;
+                retry_index += 1;
+                if retry_index > MAX_RECONNECT_RETRIES {
+                    finish_retry_exhausted(&app, session_id, generation);
+                    return;
+                }
+                let delay = retry_delay_ms(retry_index, None);
+                on_retry_scheduled(
+                    &app,
+                    session_id,
+                    generation,
+                    Some(connection_generation),
+                    ListeningErrorCode::Network,
+                    "Audio buffering fell behind; transcription will resume after reconnecting.".to_string(),
+                    Some(delay),
+                );
+                let cancelled = tokio::select! {
+                    _ = sleep(Duration::from_millis(delay)) => false,
+                    _ = wait_for_cancel(&mut cancel_rx) => true,
+                };
+                if cancelled || *cancel_rx.borrow() {
+                    return;
+                }
+                continue 'outer;
+            }
+            ConnectionEnd::Transient {
+                code,
+                message,
+                retry_after_ms,
+            } => {
+                close_socket_best_effort(&mut writer).await;
+                retry_index += 1;
+                if retry_index > MAX_RECONNECT_RETRIES {
+                    finish_retry_exhausted(&app, session_id, generation);
+                    return;
+                }
+                let delay = retry_delay_ms(retry_index, retry_after_ms);
+                on_retry_scheduled(
+                    &app,
+                    session_id,
+                    generation,
+                    Some(connection_generation),
+                    code,
+                    message,
+                    Some(delay),
+                );
+                let cancelled = tokio::select! {
+                    _ = sleep(Duration::from_millis(delay)) => false,
+                    _ = wait_for_cancel(&mut cancel_rx) => true,
+                };
+                if cancelled || *cancel_rx.borrow() {
+                    return;
+                }
+                continue 'outer;
+            }
+        }
+    }
+}

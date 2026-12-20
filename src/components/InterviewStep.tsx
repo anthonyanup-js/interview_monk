@@ -1,16 +1,23 @@
-import type { ContextScope, InterviewType } from "../types";
+import type {
+  ContextScope,
+  InterviewType,
+  TranscriptionLanguageConfig,
+  TranscriptionModel,
+} from "../types";
 
 interface InterviewStepProps {
   interviewType: InterviewType;
   contextScope: ContextScope;
-  language: string;
+  transcription: TranscriptionLanguageConfig;
   savedInterviewType: InterviewType | null;
   savedContextScope: ContextScope | null;
+  savedTranscription: TranscriptionLanguageConfig | null;
   hasPinnedDocuments: boolean;
   busy: boolean;
   error: string | null;
   onInterviewTypeChange: (value: InterviewType) => void;
   onContextScopeChange: (value: ContextScope) => void;
+  onTranscriptionChange: (value: TranscriptionLanguageConfig) => void;
   onBack: () => void;
   onContinue: () => void;
 }
@@ -43,6 +50,64 @@ const INTERVIEW_TYPES: ReadonlyArray<{
   },
 ];
 
+export const MULTILINGUAL_HINT_OPTIONS: ReadonlyArray<{ code: string; name: string }> = [
+  { code: "af", name: "Afrikaans" },
+  { code: "ar", name: "Arabic" },
+  { code: "be", name: "Belarusian" },
+  { code: "bn", name: "Bengali" },
+  { code: "bs", name: "Bosnian" },
+  { code: "bg", name: "Bulgarian" },
+  { code: "ca", name: "Catalan" },
+  { code: "zh-HK", name: "Chinese (Cantonese, Traditional)" },
+  { code: "zh-CN", name: "Chinese (Mandarin, Simplified)" },
+  { code: "hr", name: "Croatian" },
+  { code: "cs", name: "Czech" },
+  { code: "da", name: "Danish" },
+  { code: "nl", name: "Dutch" },
+  { code: "en", name: "English" },
+  { code: "et", name: "Estonian" },
+  { code: "fi", name: "Finnish" },
+  { code: "nl-BE", name: "Flemish" },
+  { code: "fr", name: "French" },
+  { code: "gl", name: "Galician" },
+  { code: "de", name: "German" },
+  { code: "el", name: "Greek" },
+  { code: "gu", name: "Gujarati" },
+  { code: "he", name: "Hebrew" },
+  { code: "hi", name: "Hindi" },
+  { code: "hu", name: "Hungarian" },
+  { code: "id", name: "Indonesian" },
+  { code: "it", name: "Italian" },
+  { code: "ja", name: "Japanese" },
+  { code: "kn", name: "Kannada" },
+  { code: "ko", name: "Korean" },
+  { code: "lv", name: "Latvian" },
+  { code: "lt", name: "Lithuanian" },
+  { code: "mk", name: "Macedonian" },
+  { code: "ms", name: "Malay" },
+  { code: "mr", name: "Marathi" },
+  { code: "no", name: "Norwegian" },
+  { code: "fa", name: "Persian" },
+  { code: "pl", name: "Polish" },
+  { code: "pt", name: "Portuguese" },
+  { code: "ro", name: "Romanian" },
+  { code: "ru", name: "Russian" },
+  { code: "sr", name: "Serbian" },
+  { code: "sk", name: "Slovak" },
+  { code: "sl", name: "Slovenian" },
+  { code: "es", name: "Spanish" },
+  { code: "sv", name: "Swedish" },
+  { code: "tl", name: "Tagalog" },
+  { code: "ta", name: "Tamil" },
+  { code: "te", name: "Telugu" },
+  { code: "th", name: "Thai" },
+  { code: "tr", name: "Turkish" },
+  { code: "uk", name: "Ukrainian" },
+  { code: "vi", name: "Vietnamese" },
+  { code: "xh", name: "Xhosa" },
+  { code: "zu", name: "Zulu" },
+];
+
 function typeLabel(value: InterviewType): string {
   switch (value) {
     case "coding":
@@ -56,17 +121,33 @@ function typeLabel(value: InterviewType): string {
   }
 }
 
+function transcriptionLabel(config: TranscriptionLanguageConfig): string {
+  if (config.model === "english") {
+    return "English";
+  }
+  if (config.hints.length === 0) {
+    return "Multilingual (auto-detect)";
+  }
+  const names = config.hints.map(
+    (code) =>
+      MULTILINGUAL_HINT_OPTIONS.find((option) => option.code === code)?.name ?? code,
+  );
+  return `Multilingual (${names.join(", ")})`;
+}
+
 export function InterviewStep({
   interviewType,
   contextScope,
-  language,
+  transcription,
   savedInterviewType,
   savedContextScope,
+  savedTranscription,
   hasPinnedDocuments,
   busy,
   error,
   onInterviewTypeChange,
   onContextScopeChange,
+  onTranscriptionChange,
   onBack,
   onContinue,
 }: InterviewStepProps) {
@@ -74,6 +155,27 @@ export function InterviewStep({
   const wideningScope =
     savedContextScope === "problem_only" && contextScope === "interview_context";
   const typeChanged = savedInterviewType !== null && savedInterviewType !== interviewType;
+  const transcriptionChanged =
+    savedTranscription !== null &&
+    (savedTranscription.model !== transcription.model ||
+      savedTranscription.hints.join(",") !== transcription.hints.join(","));
+
+  const setModel = (model: TranscriptionModel) => {
+    onTranscriptionChange({
+      model,
+      hints: model === "english" ? [] : transcription.hints,
+    });
+  };
+
+  const toggleHint = (code: string, checked: boolean) => {
+    const next = checked
+      ? [...transcription.hints, code]
+      : transcription.hints.filter((entry) => entry !== code);
+    onTranscriptionChange({
+      model: "multilingual",
+      hints: next,
+    });
+  };
 
   return (
     <section className="setup-step setup-step-wide" aria-labelledby="interview-title">
@@ -81,8 +183,8 @@ export function InterviewStep({
         Interview setup
       </h1>
       <p className="setup-copy">
-        Choose the interview type and context scope for this session. Reviewed texts stay in RAM
-        only and are not written to disk.
+        Choose the interview type, transcription language, and context scope for this session.
+        Reviewed texts stay in RAM only and are not written to disk.
       </p>
 
       <div className="form-section">
@@ -114,10 +216,87 @@ export function InterviewStep({
         </div>
       </div>
 
-      <p className="setup-note">
-        Language: <strong>{language}</strong>. Language selection arrives with listening setup in a
-        later phase.
-      </p>
+      <div className="form-section">
+        <span className="field-label" id="transcription-language-label">
+          Transcription language
+        </span>
+        <div
+          className="provider-options"
+          role="radiogroup"
+          aria-labelledby="transcription-language-label"
+        >
+          <button
+            type="button"
+            role="radio"
+            aria-checked={transcription.model === "english"}
+            className={`provider-option${transcription.model === "english" ? " is-selected" : ""}`}
+            disabled={busy}
+            onClick={() => setModel("english")}
+          >
+            <span className="provider-name">English</span>
+            <span className="provider-description">
+              Deepgram Flux English model (flux-general-en). No language hints are sent.
+            </span>
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={transcription.model === "multilingual"}
+            className={`provider-option${transcription.model === "multilingual" ? " is-selected" : ""}`}
+            disabled={busy}
+            onClick={() => setModel("multilingual")}
+          >
+            <span className="provider-name">Multilingual</span>
+            <span className="provider-description">
+              Deepgram Flux multilingual model (flux-general-multi), with optional supported
+              language hints. With no hints selected, the spoken language is auto-detected.
+            </span>
+          </button>
+        </div>
+        <p className="setup-note">
+          Current transcription language: <strong>{transcriptionLabel(transcription)}</strong>.
+          The chosen language settings are sent to Deepgram while listening is active. The
+          reviewed résumé, job description, and local glossary are never sent to Deepgram.
+        </p>
+        {transcription.model === "multilingual" ? (
+          <details className="language-hints">
+            <summary>
+              Language hints ({transcription.hints.length} selected; none means auto-detect)
+            </summary>
+            <div className="language-hint-grid">
+              {MULTILINGUAL_HINT_OPTIONS.map((option) => {
+                const checked = transcription.hints.includes(option.code);
+                return (
+                  <label className="review-check language-hint-option" key={option.code}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={busy}
+                      onChange={(event) => toggleHint(option.code, event.currentTarget.checked)}
+                    />
+                    {option.name} ({option.code})
+                  </label>
+                );
+              })}
+            </div>
+            {transcription.hints.length > 0 ? (
+              <button
+                type="button"
+                className="text-button"
+                disabled={busy}
+                onClick={() =>
+                  onTranscriptionChange({
+                    model: "multilingual",
+                    hints: [],
+                  })
+                }
+              >
+                Clear hints (auto-detect)
+              </button>
+            ) : null}
+          </details>
+        ) : null}
+      </div>
 
       <div className="form-section">
         <span className="field-label" id="context-scope-label">
@@ -187,6 +366,13 @@ export function InterviewStep({
         <p className="setup-note" role="status">
           The interview type will change from{" "}
           {savedInterviewType ? typeLabel(savedInterviewType) : ""} to {typeLabel(interviewType)}.
+        </p>
+      ) : null}
+
+      {transcriptionChanged && savedTranscription ? (
+        <p className="setup-note" role="status">
+          The transcription language will change from{" "}
+          {transcriptionLabel(savedTranscription)} to {transcriptionLabel(transcription)}.
         </p>
       ) : null}
 

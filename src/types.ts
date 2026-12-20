@@ -81,6 +81,12 @@ export interface ProfileSummary {
 
 export type InterviewType = "coding" | "technical" | "hr_behavioral" | "custom";
 export type ContextScope = "interview_context" | "problem_only";
+export type TranscriptionModel = "english" | "multilingual";
+
+export interface TranscriptionLanguageConfig {
+  model: TranscriptionModel;
+  hints: string[];
+}
 
 export interface ReviewedDocumentSummary {
   charCount: number;
@@ -125,6 +131,7 @@ export interface ContextFitSummary {
 export interface InterviewSnapshot {
   interviewType: InterviewType;
   language: string;
+  transcription: TranscriptionLanguageConfig;
   contextScope: ContextScope;
   resume: ReviewedDocumentSummary | null;
   jobDescription: ReviewedDocumentSummary | null;
@@ -398,6 +405,111 @@ export interface MemoryUsage {
   exceeded: boolean;
 }
 
+export type AudioSourceKind = "process" | "output_device";
+
+export interface AudioSourceSummary {
+  id: string;
+  kind: AudioSourceKind;
+  name: string;
+  detail: string | null;
+  isCallApp: boolean;
+}
+
+export interface AudioSourceCatalog {
+  platform: Platform;
+  processCaptureSupported: boolean;
+  processCaptureReason: string | null;
+  outputCaptureSupported: boolean;
+  outputCaptureReason: string | null;
+  apps: AudioSourceSummary[];
+  devices: AudioSourceSummary[];
+}
+
+export type ListeningState =
+  | "off"
+  | "starting"
+  | "listening"
+  | "reconnecting"
+  | "stopping"
+  | "unavailable";
+
+export type SpeechDraftOrigin = "final_turn" | "stopped" | "interrupted" | "gap";
+
+export interface GlossarySuggestion {
+  id: string;
+  start: number;
+  end: number;
+  heard: string;
+  alternatives: string[];
+  reason: string;
+}
+
+export interface SpeechDraft {
+  id: string;
+  text: string;
+  origin: SpeechDraftOrigin;
+  edited: boolean;
+  held: boolean;
+  gap: boolean;
+  suggestions: GlossarySuggestion[];
+}
+
+export interface LiveSpeechTurn {
+  connectionGeneration: number;
+  turnIndex: number;
+  event: string;
+  transcript: string;
+}
+
+export type ListeningErrorCode =
+  | "missing_key"
+  | "vault_error"
+  | "bad_credentials"
+  | "missing_access"
+  | "payment_required"
+  | "rate_limited"
+  | "rejected"
+  | "network"
+  | "connection_timeout"
+  | "provider_unavailable"
+  | "invalid_response"
+  | "retry_exhausted"
+  | "capture_failed"
+  | "permission_denied"
+  | "unsupported"
+  | "source_unavailable"
+  | "source_changed"
+  | "internal";
+
+export interface ListeningErrorInfo {
+  code: ListeningErrorCode;
+  message: string;
+  retryable: boolean;
+  retryAfterMs: number | null;
+}
+
+export interface ListeningSnapshot {
+  state: ListeningState;
+  desired: boolean;
+  sequence: number;
+  connectionGeneration: number;
+  audioLevel: number;
+  source: AudioSourceSummary | null;
+  selectedSourceId: string | null;
+  error: ListeningErrorInfo | null;
+  gap: boolean;
+  deepgramConfigured: boolean;
+  manualMode: boolean;
+  liveTurn: LiveSpeechTurn | null;
+  drafts: SpeechDraft[];
+}
+
+export interface ListeningChangedPayload {
+  sessionId: number;
+  sessionRevision: number;
+  listening: ListeningSnapshot;
+}
+
 export interface SessionSnapshot {
   sessionId: number;
   revision: number;
@@ -425,6 +537,7 @@ export interface SessionSnapshot {
   groundingConflict: GroundingConflict | null;
   memory: MemoryUsage;
   automationHeld: boolean;
+  listening: ListeningSnapshot;
 }
 
 export interface SessionReviewDocuments {

@@ -16,6 +16,7 @@ import type {
   InterviewType,
   SessionSnapshot,
   SetupSnapshot,
+  TranscriptionLanguageConfig,
   UsernameCheckResponse,
 } from "../types";
 
@@ -197,6 +198,8 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
 
   const [interviewType, setInterviewType] = useState<InterviewType>("coding");
   const [contextScope, setContextScope] = useState<ContextScope>("interview_context");
+  const [transcriptionLanguage, setTranscriptionLanguage] =
+    useState<TranscriptionLanguageConfig>({ model: "english", hints: [] });
   const [resumeText, setResumeText] = useState("");
   const [jobDescriptionText, setJobDescriptionText] = useState("");
   const [resumeSourceLabel, setResumeSourceLabel] = useState<string | null>(null);
@@ -255,6 +258,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
   const resetInterviewDrafts = () => {
     setInterviewType("coding");
     setContextScope("interview_context");
+    setTranscriptionLanguage({ model: "english", hints: [] });
     setResumeText("");
     setJobDescriptionText("");
     setResumeSourceLabel(null);
@@ -312,6 +316,9 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
     if (step === "interview" && snapshot) {
       setInterviewType(snapshot.interview.interviewType);
       setContextScope(snapshot.interview.contextScope);
+      setTranscriptionLanguage(
+        snapshot.interview.transcription ?? { model: "english", hints: [] },
+      );
     }
   }, [step, snapshot?.setupGeneration]);
 
@@ -777,6 +784,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
       next = await invoke<SetupSnapshot>("set_interview_settings", {
         interviewType,
         contextScope,
+        transcriptionLanguage,
       });
       if (!mountedRef.current) {
         return;
@@ -989,6 +997,9 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
     const current = snapshotRef.current;
     setInterviewType(current?.interview.interviewType ?? "coding");
     setContextScope(current?.interview.contextScope ?? "interview_context");
+    setTranscriptionLanguage(
+      current?.interview.transcription ?? { model: "english", hints: [] },
+    );
     setHistory([...history, "ready"]);
     setStep("interview");
   };
@@ -1074,7 +1085,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
           interview.contextScope === "interview_context"
             ? "interview type, answer settings, current question, scoped history, reviewed résumé and job description text, corrections, notes, and only a screenshot you explicitly send in a later phase."
             : "Problem only sends the active problem, its explicitly related material, coding preferences, and trusted instructions; it omits the reviewed résumé, job description, their indexes, personal facts, and notes. Another speaker or the user could still include personal details in a task."
-        } Model-list requests and key authorization go to ${providerName} during selection or explicit refresh. Deepgram receives audio only while listening is active in a later phase.`
+        } Model-list requests and key authorization go to ${providerName} during selection or explicit refresh. Deepgram receives audio from the selected call app or output device, plus the chosen language settings, only while listening is active; the reviewed résumé, job description, and local glossary are not sent to Deepgram.`
       : "Choose an answer provider to see the answer-request destination.";
 
     return (
@@ -1084,8 +1095,8 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
         </h1>
         <p className="setup-copy">
           Review the session setup. Both reviewed texts are pinned in RAM for this session; session
-          content is not written to disk. Start opens a manual typed-chat session. Listening and
-          audio are not available yet in this phase.
+          content is not written to disk. Start opens a session with listening off. You can choose
+          an audio source and start listening from the chat header.
         </p>
         <dl className="ready-summary">
           <div className="ready-row">
@@ -1122,7 +1133,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
           </div>
           <div className="ready-row">
             <dt>Language</dt>
-            <dd>{interview.language} (fixed placeholder until listening setup adds language)</dd>
+            <dd>{interview.language}</dd>
           </div>
           <div className="ready-row">
             <dt>Context scope</dt>
@@ -1225,7 +1236,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
           <p className="setup-note">
             {fitNeedsAction
               ? "Resolve the context-fit warning before starting."
-              : "Manual chat starts with typed questions only. End Session returns to a blank Welcome."}
+              : "The session starts with listening off. End Session stops listening and returns to a blank Welcome."}
           </p>
         </div>
         <div className="ready-actions">
@@ -1499,9 +1510,10 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
           <InterviewStep
             interviewType={interviewType}
             contextScope={contextScope}
-            language={snapshot.interview.language}
+            transcription={transcriptionLanguage}
             savedInterviewType={snapshot.interview.interviewType}
             savedContextScope={snapshot.interview.contextScope}
+            savedTranscription={snapshot.interview.transcription}
             hasPinnedDocuments={Boolean(
               snapshot.interview.resume && snapshot.interview.jobDescription,
             )}
@@ -1513,6 +1525,10 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
             }}
             onContextScopeChange={(value) => {
               setContextScope(value);
+              setInterviewActionError(null);
+            }}
+            onTranscriptionChange={(value) => {
+              setTranscriptionLanguage(value);
               setInterviewActionError(null);
             }}
             onBack={handleInterviewBack}
