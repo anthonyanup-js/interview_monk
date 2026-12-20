@@ -294,6 +294,29 @@ pub fn commit_profile(state: &AppState, prepared: PreparedProfile) -> SetupSnaps
     snapshot_of(&setup)
 }
 
+pub fn clear_after_session_end(state: &AppState) {
+    let mut setup = state
+        .setup
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let next_generation = setup.setup_generation.wrapping_add(1);
+    setup.setup_generation = if next_generation == 0 {
+        1
+    } else {
+        next_generation
+    };
+    setup.profile = None;
+    setup.keys = KeyStatuses::default();
+    setup.manual_chat = false;
+    setup.selected_provider = None;
+    setup.selected_model = None;
+    setup.credential_revisions = CredentialRevisions::default();
+    setup.catalog_cache.clear();
+    setup.active_catalog_requests.clear();
+    setup.canceled_catalog_operations.clear();
+    setup.interview = crate::interview::InterviewState::default();
+}
+
 pub fn set_manual_chat(state: &AppState, manual_chat: bool) -> Result<SetupSnapshot, String> {
     let mut setup = state
         .setup

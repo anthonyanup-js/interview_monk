@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::{PhysicalPosition, PhysicalSize};
 
+use crate::session::SessionStore;
 use crate::setup::SetupState;
 use crate::shortcuts::ShortcutRegistry;
 
@@ -44,6 +45,7 @@ pub struct AppState {
     pub shortcuts: Mutex<ShortcutRegistry>,
     pub window_mode: Mutex<WindowModeState>,
     pub setup: Mutex<SetupState>,
+    pub session: Mutex<SessionStore>,
 }
 
 impl AppState {
@@ -62,6 +64,7 @@ impl AppState {
             shortcuts: Mutex::new(ShortcutRegistry::new(platform)),
             window_mode: Mutex::new(WindowModeState::default()),
             setup: Mutex::new(SetupState::default()),
+            session: Mutex::new(SessionStore::default()),
         }
     }
 }

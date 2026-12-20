@@ -231,6 +231,23 @@ pub struct ProjectSummary {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProjectDetail {
+    pub id: String,
+    pub name: String,
+    pub dates: Option<String>,
+    pub technologies: Vec<String>,
+    pub passage: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResumePassage {
+    pub passage: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResumeIndexSummary {
     pub paragraph_count: usize,
     pub employer_count: usize,
@@ -325,7 +342,7 @@ fn summarize_index(index: &ResumeIndex) -> ResumeIndexSummary {
     }
 }
 
-fn project_summary(project: &ResumeProject) -> ProjectSummary {
+fn project_technologies(project: &ResumeProject) -> Vec<String> {
     let mut technologies = Vec::new();
     for technology in &project.technologies {
         if !technologies
@@ -335,11 +352,160 @@ fn project_summary(project: &ResumeProject) -> ProjectSummary {
             technologies.push(technology.value.clone());
         }
     }
+    technologies
+}
+
+fn project_summary(project: &ResumeProject) -> ProjectSummary {
     ProjectSummary {
         id: project.id.clone(),
         name: project.name.clone(),
         dates: project.dates.as_ref().map(|dates| dates.value.clone()),
-        technologies,
+        technologies: project_technologies(project),
+    }
+}
+
+impl ResumeIndex {
+    pub fn project_detail(&self, project_id: &str, source_text: &str) -> Option<ProjectDetail> {
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)?;
+        let passage = self
+            .paragraphs
+            .iter()
+            .find(|paragraph| paragraph.id == project.paragraph_id)
+            .and_then(|paragraph| source_text.get(paragraph.span.start..paragraph.span.end))
+            .unwrap_or_default()
+            .to_string();
+        Some(ProjectDetail {
+            id: project.id.clone(),
+            name: project.name.clone(),
+            dates: project.dates.as_ref().map(|dates| dates.value.clone()),
+            technologies: project_technologies(project),
+            passage,
+        })
+    }
+
+    pub fn all_project_details(&self, source_text: &str) -> Vec<ProjectDetail> {
+        self.projects
+            .iter()
+            .filter_map(|project| self.project_detail(&project.id, source_text))
+            .collect()
+    }
+
+    pub fn find_mentioned_projects(&self, text: &str) -> Vec<String> {
+        let lower_text = text.to_lowercase();
+        let mut matches: Vec<(usize, String)> = Vec::new();
+        for project in &self.projects {
+            let name = project.name.trim();
+            if name.len() < 2 {
+                continue;
+            }
+            let lower_name = name.to_lowercase();
+            let matched = lower_text.match_indices(lower_name.as_str()).any(|(start, found)| {
+                let end = start + found.len();
+                let before_ok = lower_text[..start]
+                    .chars()
+                    .next_back()
+                    .map(|character| !character.is_alphanumeric())
+                    .unwrap_or(true);
+                let after_ok = lower_text[end..]
+                    .chars()
+                    .next()
+                    .map(|character| !character.is_alphanumeric())
+                    .unwrap_or(true);
+                before_ok && after_ok
+            });
+            if matched {
+                matches.push((name.len(), project.id.clone()));
+            }
+        }
+        matches.sort_by(|left, right| right.0.cmp(&left.0));
+        let mut ids = Vec::new();
+        for (_, id) in matches {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    pub fn best_resume_passage(&self, source_text: &str, query: &str) -> Option<ResumePassage> {
+        let lower_query = query.to_lowercase();
+        let mut tokens: Vec<String> = lower_query
+            .split(|character: char| !character.is_alphanumeric())
+            .filter(|token| token.len() >= 4)
+            .map(|token| token.to_string())
+            .collect();
+        for term in TECH_TERMS_CI {
+            if lower_query.contains(term) && !tokens.iter().any(|token| token == term) {
+                tokens.push((*term).to_string());
+            }
+        }
+        let stop_words = [
+            "your", "about", "which", "what", "this", "that", "have", "with", "from", "tell",
+            "does", "used", "using", "project", "work", "experience", "were", "would", "could",
+        ];
+        tokens.retain(|token| !stop_words.contains(&token.as_str()));
+
+        let mut best: Option<(usize, usize, ResumePassage)> = None;
+        for paragraph in &self.paragraphs {
+            if paragraph.section.is_none() && paragraph.employer.is_none() && paragraph.project.is_none() && paragraph.role.is_none() && paragraph.responsibilities.is_empty() {
+                continue;
+            }
+            let Some(slice) = source_text.get(paragraph.span.start..paragraph.span.end) else {
+                continue;
+            };
+            if slice.trim().is_empty() {
+                continue;
+            }
+            let lower_slice = slice.to_lowercase();
+            let mut score = 0usize;
+            for token in &tokens {
+                if lower_slice.contains(token.as_str()) {
+                    score += 1;
+                }
+            }
+            let project = self
+                .projects
+                .iter()
+                .find(|project| project.paragraph_id == paragraph.id);
+            let passage = ResumePassage {
+                passage: slice.to_string(),
+                project_id: project.map(|entry| entry.id.clone()),
+                project_name: project.map(|entry| entry.name.clone()),
+            };
+            let replace = match &best {
+                None => true,
+                Some((best_score, best_order, _)) => {
+                    score > *best_score
+                        || (score == *best_score && paragraph.id < *best_order)
+                }
+            };
+            if replace {
+                best = Some((score, paragraph.id, passage));
+            }
+        }
+        if let Some((score, _, passage)) = best {
+            if score > 0 {
+                return Some(passage);
+            }
+        }
+        self.paragraphs.iter().find_map(|paragraph| {
+            let slice = source_text.get(paragraph.span.start..paragraph.span.end)?;
+            if slice.trim().is_empty() || paragraph.employer.is_none() && paragraph.project.is_none() && paragraph.role.is_none() && paragraph.responsibilities.is_empty() && paragraph.technologies.is_empty() {
+                return None;
+            }
+            let project = self
+                .projects
+                .iter()
+                .find(|project| project.paragraph_id == paragraph.id);
+            Some(ResumePassage {
+                passage: slice.to_string(),
+                project_id: project.map(|entry| entry.id.clone()),
+                project_name: project.map(|entry| entry.name.clone()),
+            })
+        })
     }
 }
 

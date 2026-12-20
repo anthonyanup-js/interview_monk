@@ -10,12 +10,14 @@ import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
 import { ShortcutsPanel } from "./components/ShortcutsPanel";
 import { Titlebar } from "./components/Titlebar";
 import { maskAllSecrets } from "./components/CredentialField";
+import { SessionWorkspace } from "./components/SessionWorkspace";
 import { SetupFlow } from "./components/SetupFlow";
 import { buildAccelerator, isReloadShortcut } from "./lib/keyboard";
 import type {
   AlphaChanged,
   AppInfo,
   Platform,
+  SessionSnapshot,
   ShortcutAction,
   ShortcutInfo,
   WindowModeInfo,
@@ -67,6 +69,7 @@ function App() {
   const [recordingAction, setRecordingAction] = useState<ShortcutAction | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [setupFocusSignal, setSetupFocusSignal] = useState(0);
+  const [sessionSnapshot, setSessionSnapshot] = useState<SessionSnapshot | null>(null);
 
   const shortcutsButtonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -137,6 +140,15 @@ function App() {
         return;
       }
       applyInfo(info);
+      const existingSession = await invoke<SessionSnapshot | null>(
+        "get_session_snapshot",
+      ).catch(() => null);
+      if (disposed) {
+        return;
+      }
+      if (existingSession) {
+        setSessionSnapshot(existingSession);
+      }
       setReady(true);
 
       void invoke<ShortcutInfo[]>("resume_shortcuts")
@@ -493,6 +505,19 @@ function App() {
     void invoke("quit_app").catch(() => {});
   }, []);
 
+  const handleSessionStarted = useCallback((snapshot: SessionSnapshot) => {
+    setSessionSnapshot(snapshot);
+    setPanelOpen(false);
+    setFeedback(null);
+  }, []);
+
+  const handleSessionEnded = useCallback(() => {
+    setSessionSnapshot(null);
+    setPanelOpen(false);
+    setFeedback(null);
+    setSetupFocusSignal((value) => value + 1);
+  }, []);
+
   const handleTitlebarMouseDown = useCallback(
     (event: ReactMouseEvent<HTMLElement>) => {
       if (event.button !== 0) {
@@ -634,8 +659,24 @@ function App() {
           onToggleMaximize={handleToggleMaximize}
           onQuit={handleQuit}
         />
-        <main className="workspace setup-workspace">
-          <SetupFlow focusSignal={setupFocusSignal} />
+        <main
+          className={
+            sessionSnapshot ? "workspace session-workspace" : "workspace setup-workspace"
+          }
+        >
+          {sessionSnapshot ? (
+            <SessionWorkspace
+              initialSnapshot={sessionSnapshot}
+              shortcutsPanelOpen={panelOpen}
+              focusSignal={setupFocusSignal}
+              onSessionEnded={handleSessionEnded}
+            />
+          ) : (
+            <SetupFlow
+              focusSignal={setupFocusSignal}
+              onSessionStarted={handleSessionStarted}
+            />
+          )}
         </main>
         <footer className="statusbar">
           {loadError ? (

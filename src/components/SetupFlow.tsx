@@ -14,6 +14,7 @@ import type {
   DocumentExtraction,
   DocumentExtractionError,
   InterviewType,
+  SessionSnapshot,
   SetupSnapshot,
   UsernameCheckResponse,
 } from "../types";
@@ -143,6 +144,7 @@ interface PendingNewProfile {
 
 interface SetupFlowProps {
   focusSignal: number;
+  onSessionStarted: (snapshot: SessionSnapshot) => void;
 }
 
 function errorText(error: unknown, fallback: string): string {
@@ -170,7 +172,7 @@ function visionLabel(vision: "supported" | "unsupported" | "unknown"): string {
   }
 }
 
-export function SetupFlow({ focusSignal }: SetupFlowProps) {
+export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
   const [step, setStep] = useState<SetupStep>("username");
   const [history, setHistory] = useState<SetupStep[]>([]);
   const [snapshot, setSnapshot] = useState<SetupSnapshot | null>(null);
@@ -207,6 +209,8 @@ export function SetupFlow({ focusSignal }: SetupFlowProps) {
   const [jdReviewed, setJdReviewed] = useState(false);
   const [interviewActionError, setInterviewActionError] = useState<string | null>(null);
   const [documentsActionError, setDocumentsActionError] = useState<string | null>(null);
+  const [startBusy, setStartBusy] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
 
   const modelsReturnTargetRef = useRef<"interview" | "ready">("interview");
   const resumeExtractionSeqRef = useRef(0);
@@ -245,6 +249,7 @@ export function SetupFlow({ focusSignal }: SetupFlowProps) {
     setDocumentsActionError(null);
     setResumeError(null);
     setJdError(null);
+    setStartError(null);
   };
 
   const resetInterviewDrafts = () => {
@@ -1011,6 +1016,42 @@ export function SetupFlow({ focusSignal }: SetupFlowProps) {
     setStep("documents");
   };
 
+  const handleStartSession = async () => {
+    if (startBusy) {
+      return;
+    }
+    const current = snapshotRef.current;
+    if (!current?.profile) {
+      setStartError("Select a profile first.");
+      return;
+    }
+    if (!current.selectedProvider || !current.selectedModel) {
+      setStartError("Choose a provider and model before starting.");
+      return;
+    }
+    const generation = current.setupGeneration;
+    setStartError(null);
+    setStartBusy(true);
+    try {
+      const next = await invoke<SessionSnapshot>("start_session");
+      if (!mountedRef.current) {
+        return;
+      }
+      if (snapshotRef.current?.setupGeneration !== generation) {
+        return;
+      }
+      onSessionStarted(next);
+    } catch (error) {
+      if (mountedRef.current) {
+        setStartError(errorText(error, "The session could not be started."));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setStartBusy(false);
+      }
+    }
+  };
+
   const renderReady = (ready: SetupSnapshot) => {
     if (!ready.profile) {
       return null;
@@ -1043,7 +1084,8 @@ export function SetupFlow({ focusSignal }: SetupFlowProps) {
         </h1>
         <p className="setup-copy">
           Review the session setup. Both reviewed texts are pinned in RAM for this session; session
-          content is not written to disk. Starting an answer session is not available yet.
+          content is not written to disk. Start opens a manual typed-chat session. Listening and
+          audio are not available yet in this phase.
         </p>
         <dl className="ready-summary">
           <div className="ready-row">
@@ -1137,6 +1179,11 @@ export function SetupFlow({ focusSignal }: SetupFlowProps) {
         {!model ? (
           <p className="setup-note">Choose a model before starting an answer session.</p>
         ) : null}
+        {startError ? (
+          <p className="form-error" role="alert">
+            {startError}
+          </p>
+        ) : null}
         {fitNeedsAction ? (
           <div className="setup-warning fit-warning">
             <p>{fit.message}</p>
@@ -1158,6 +1205,29 @@ export function SetupFlow({ focusSignal }: SetupFlowProps) {
             </div>
           </div>
         ) : null}
+        <div className="ready-start-row">
+          <button
+            type="button"
+            className="primary-button"
+            disabled={
+              !ready.selectedProvider ||
+              !ready.selectedModel ||
+              fitNeedsAction ||
+              startBusy ||
+              actionBusy
+            }
+            onClick={() => {
+              void handleStartSession();
+            }}
+          >
+            {startBusy ? "Starting..." : "Start manual chat"}
+          </button>
+          <p className="setup-note">
+            {fitNeedsAction
+              ? "Resolve the context-fit warning before starting."
+              : "Manual chat starts with typed questions only. End Session returns to a blank Welcome."}
+          </p>
+        </div>
         <div className="ready-actions">
           <button type="button" className="secondary-button" onClick={handleReadyEditDeepgram}>
             Edit Deepgram key

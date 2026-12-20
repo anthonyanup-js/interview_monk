@@ -1,0 +1,2515 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { Channel, invoke } from "@tauri-apps/api/core";
+
+import { AnswerMarkdown } from "./AnswerMarkdown";
+import { SessionModelDialog } from "./SessionModelDialog";
+import type {
+  AnswerAttempt,
+  AnswerChannelEvent,
+  AnswerProvider,
+  AttemptStatus,
+  ContextScope,
+  GeminiThinkingSetting,
+  GroundingConflict,
+  GroundingPrompt,
+  InterviewType,
+  QuestionRecord,
+  ReplyTargetInput,
+  ResponseMode,
+  SendQuestionOutcome,
+  SessionReviewDocuments,
+  SessionSnapshot,
+} from "../types";
+
+const STANDARD_LANGUAGES: ReadonlyArray<string> = [
+  "Python 3",
+  "Python",
+  "JavaScript",
+  "TypeScript",
+  "Java",
+  "C++",
+  "C#",
+  "C",
+  "Go",
+  "Rust",
+  "Kotlin",
+  "Swift",
+  "Ruby",
+  "PHP",
+  "SQL",
+];
+
+const RESPONSE_MODE_LABELS: Record<ResponseMode, string> = {
+  auto: "Auto",
+  hint: "Hint",
+  approach: "Approach",
+  both_solutions: "Both solutions",
+  code_only: "Code only",
+};
+
+const RESPONSE_MODE_OPTIONS: ReadonlyArray<ResponseMode> = [
+  "auto",
+  "hint",
+  "approach",
+  "both_solutions",
+  "code_only",
+];
+
+function errorText(error: unknown, fallback: string): string {
+  if (typeof error === "string" && error.trim().length > 0) {
+    return error;
+  }
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message;
+  }
+  return fallback;
+}
+
+function providerLabel(provider: AnswerProvider): string {
+  return provider === "openrouter" ? "OpenRouter" : "Google Gemini";
+}
+
+function interviewTypeLabel(type: InterviewType): string {
+  switch (type) {
+    case "coding":
+      return "Coding";
+    case "technical":
+      return "Technical";
+    case "hr_behavioral":
+      return "HR/Behavioral";
+    default:
+      return "Custom";
+  }
+}
+
+function scopeLabel(scope: ContextScope): string {
+  return scope === "problem_only" ? "Problem only" : "Interview context";
+}
+
+function formatBytes(value: number): string {
+  if (value >= 1024 * 1024) {
+    return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (value >= 1024) {
+    return `${(value / 1024).toFixed(1)} KB`;
+  }
+  return `${value} B`;
+}
+
+function attemptStatusLabel(status: AttemptStatus): string {
+  switch (status) {
+    case "starting":
+      return "Starting";
+    case "streaming":
+      return "Streaming";
+    case "completed":
+      return "Completed";
+    case "stopped":
+      return "Stopped";
+    case "failed":
+      return "Failed";
+    case "incomplete":
+      return "Incomplete";
+  }
+}
+
+function findActiveAttempt(
+  snapshot: SessionSnapshot,
+): { question: QuestionRecord; attempt: AnswerAttempt } | null {
+  const id = snapshot.activeAttemptId;
+  if (!id) {
+    return null;
+  }
+  for (const question of snapshot.questions) {
+    const attempt = question.attempts.find((entry) => entry.id === id);
+    if (attempt) {
+      return { question, attempt };
+    }
+  }
+  return null;
+}
+
+function findLastAttempt(snapshot: SessionSnapshot): AnswerAttempt | null {
+  let last: AnswerAttempt | null = null;
+  for (const question of snapshot.questions) {
+    for (const attempt of question.attempts) {
+      last = attempt;
+    }
+  }
+  return last;
+}
+
+function lastCompletedProviderAttemptBefore(
+  questions: QuestionRecord[],
+  questionId: string,
+): AnswerAttempt | null {
+  let last: AnswerAttempt | null = null;
+  for (const question of questions) {
+    if (question.id === questionId) {
+      break;
+    }
+    for (const attempt of question.attempts) {
+      if (
+        attempt.origin === "provider" &&
+        attempt.status === "completed" &&
+        attempt.text.trim().length > 0
+      ) {
+        last = attempt;
+      }
+    }
+  }
+  return last;
+}
+
+interface PendingDeltaChunk {
+  seq: number;
+  delta: string;
+}
+
+interface PendingDelta {
+  sessionId: number;
+  questionId: string;
+  attemptId: string;
+  chunks: PendingDeltaChunk[];
+}
+
+interface SessionWorkspaceProps {
+  initialSnapshot: SessionSnapshot;
+  shortcutsPanelOpen: boolean;
+  focusSignal: number;
+  onSessionEnded: () => void;
+}
+
+export function SessionWorkspace({
+  initialSnapshot,
+  shortcutsPanelOpen,
+  focusSignal,
+  onSessionEnded,
+}: SessionWorkspaceProps) {
+  const [snapshot, setSnapshot] = useState<SessionSnapshot>(initialSnapshot);
+  const snapshotRef = useRef<SessionSnapshot>(initialSnapshot);
+  const [draft, setDraft] = useState("");
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [composerNotice, setComposerNotice] = useState<string | null>(null);
+  const [activePrompt, setActivePrompt] = useState<GroundingPrompt | null>(null);
+  const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const [aborting, setAborting] = useState(false);
+  const [ending, setEnding] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<string>("auto");
+  const [linkedCode, setLinkedCode] = useState<{
+    questionId: string;
+    attemptId: string;
+    blockIndex: number;
+    language: string | null;
+    code: string;
+  } | null>(null);
+  const [noteEditingQuestionId, setNoteEditingQuestionId] = useState<string | null>(
+    null,
+  );
+  const [noteDraft, setNoteDraft] = useState("");
+  const [noteSaving, setNoteSaving] = useState(false);
+  const [noteError, setNoteError] = useState<{
+    questionId: string;
+    message: string;
+  } | null>(null);
+  const [confirmingAttemptId, setConfirmingAttemptId] = useState<string | null>(
+    null,
+  );
+  const [customLanguageMode, setCustomLanguageMode] = useState(false);
+  const [customLanguageDraft, setCustomLanguageDraft] = useState(
+    initialSnapshot.codeLanguagePreference ?? "",
+  );
+  const [conflictProjectPickerOpen, setConflictProjectPickerOpen] = useState(false);
+  const [conflictCorrectionOpen, setConflictCorrectionOpen] = useState(false);
+  const [conflictCorrectionText, setConflictCorrectionText] = useState("");
+  const [contextCorrectionText, setContextCorrectionText] = useState("");
+  const [conflictActionError, setConflictActionError] = useState<string | null>(null);
+  const [promptNoteDraft, setPromptNoteDraft] = useState("");
+  const [promptNoteSaving, setPromptNoteSaving] = useState(false);
+  const [modelDialogOpen, setModelDialogOpen] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const pausedRef = useRef(false);
+  const [reviewDialogOpen, setReviewDialogOpen] = useState(false);
+  const [reviewDocs, setReviewDocs] = useState<SessionReviewDocuments | null>(null);
+  const [reviewResumeChecked, setReviewResumeChecked] = useState(false);
+  const [reviewJdChecked, setReviewJdChecked] = useState(false);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [showJump, setShowJump] = useState(false);
+  const [highlightAttemptId, setHighlightAttemptId] = useState<string | null>(null);
+  const [clockMs, setClockMs] = useState(() => Date.now());
+  const [visibleQuestionCount, setVisibleQuestionCount] = useState(40);
+  const showEarlierPreserveRef = useRef<{ height: number; top: number } | null>(null);
+
+  const channelRef = useRef<Channel<AnswerChannelEvent> | null>(null);
+  const pendingDeltaRef = useRef<PendingDelta | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const nearBottomRef = useRef(true);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const noteInputRef = useRef<HTMLInputElement>(null);
+  const replySelectRef = useRef<HTMLSelectElement>(null);
+  const customLanguageInputRef = useRef<HTMLInputElement>(null);
+
+  const applySnapshot = useCallback((next: SessionSnapshot) => {
+    const current = snapshotRef.current;
+    if (next.sessionId !== current.sessionId) {
+      return;
+    }
+    if (next.revision < current.revision) {
+      return;
+    }
+    const localAttempts = new Map<string, AnswerAttempt>();
+    for (const question of current.questions) {
+      for (const attempt of question.attempts) {
+        localAttempts.set(attempt.id, attempt);
+      }
+    }
+    let mergedAny = false;
+    const mergedQuestions = next.questions.map((question) => {
+      let questionChanged = false;
+      const attempts = question.attempts.map((attempt) => {
+        const local = localAttempts.get(attempt.id);
+        if (
+          local &&
+          local.deltaSeq > attempt.deltaSeq &&
+          (attempt.status === "starting" || attempt.status === "streaming")
+        ) {
+          questionChanged = true;
+          const nextStatus: AttemptStatus =
+            local.status === "streaming" ? "streaming" : attempt.status;
+          return {
+            ...attempt,
+            text: local.text,
+            deltaSeq: local.deltaSeq,
+            status: nextStatus,
+          };
+        }
+        return attempt;
+      });
+      if (!questionChanged) {
+        return question;
+      }
+      mergedAny = true;
+      return { ...question, attempts };
+    });
+    const merged = mergedAny ? { ...next, questions: mergedQuestions } : next;
+    snapshotRef.current = merged;
+    setSnapshot(merged);
+  }, []);
+
+  const applyDeltaNow = useCallback(
+    (
+      sessionId: number,
+      questionId: string,
+      attemptId: string,
+      seq: number,
+      delta: string,
+    ) => {
+      const current = snapshotRef.current;
+      if (current.sessionId !== sessionId) {
+        return;
+      }
+      let found = false;
+      const questions = current.questions.map((question) => {
+        if (question.id !== questionId) {
+          return question;
+        }
+        const attempts = question.attempts.map((attempt) => {
+          if (attempt.id !== attemptId || seq <= attempt.deltaSeq) {
+            return attempt;
+          }
+          found = true;
+          const nextStatus: AttemptStatus =
+            attempt.status === "starting" ? "streaming" : attempt.status;
+          return {
+            ...attempt,
+            status: nextStatus,
+            text: attempt.text + delta,
+            deltaSeq: seq,
+          };
+        });
+        return found ? { ...question, attempts } : question;
+      });
+      if (!found) {
+        return;
+      }
+      const next = { ...current, questions };
+      snapshotRef.current = next;
+      setSnapshot(next);
+    },
+    [],
+  );
+
+  const flushPendingDelta = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    const pending = pendingDeltaRef.current;
+    pendingDeltaRef.current = null;
+    if (!pending || pending.chunks.length === 0) {
+      return;
+    }
+    const current = snapshotRef.current;
+    if (current.sessionId !== pending.sessionId) {
+      return;
+    }
+    let currentSeq = 0;
+    for (const question of current.questions) {
+      if (question.id !== pending.questionId) {
+        continue;
+      }
+      const attempt = question.attempts.find((entry) => entry.id === pending.attemptId);
+      if (attempt) {
+        currentSeq = attempt.deltaSeq;
+      }
+      break;
+    }
+    let combined = "";
+    let finalSeq = currentSeq;
+    for (const chunk of pending.chunks) {
+      if (chunk.seq > finalSeq) {
+        combined += chunk.delta;
+        finalSeq = chunk.seq;
+      }
+    }
+    if (combined.length === 0) {
+      return;
+    }
+    applyDeltaNow(
+      pending.sessionId,
+      pending.questionId,
+      pending.attemptId,
+      finalSeq,
+      combined,
+    );
+  }, [applyDeltaNow]);
+
+  const schedulePendingFlush = useCallback(() => {
+    if (rafRef.current !== null) {
+      return;
+    }
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const pending = pendingDeltaRef.current;
+      pendingDeltaRef.current = null;
+      if (!pending || pending.chunks.length === 0) {
+        return;
+      }
+      const current = snapshotRef.current;
+      if (current.sessionId !== pending.sessionId) {
+        return;
+      }
+      let currentSeq = 0;
+      for (const question of current.questions) {
+        if (question.id !== pending.questionId) {
+          continue;
+        }
+        const attempt = question.attempts.find(
+          (entry) => entry.id === pending.attemptId,
+        );
+        if (attempt) {
+          currentSeq = attempt.deltaSeq;
+        }
+        break;
+      }
+      let combined = "";
+      let finalSeq = currentSeq;
+      for (const chunk of pending.chunks) {
+        if (chunk.seq > finalSeq) {
+          combined += chunk.delta;
+          finalSeq = chunk.seq;
+        }
+      }
+      if (combined.length === 0) {
+        return;
+      }
+      applyDeltaNow(
+        pending.sessionId,
+        pending.questionId,
+        pending.attemptId,
+        finalSeq,
+        combined,
+      );
+    });
+  }, [applyDeltaNow]);
+
+  const handleChannelEvent = useCallback(
+    (event: AnswerChannelEvent) => {
+      if (event.type === "accepted") {
+        applySnapshot(event.snapshot);
+        if (pausedRef.current && event.snapshot.activeAttemptId) {
+          void invoke<void>("abort_answer", {
+            sessionId: event.snapshot.sessionId,
+            attemptId: event.snapshot.activeAttemptId,
+          }).catch(() => {});
+        }
+        return;
+      }
+      if (event.type === "done") {
+        if (rafRef.current !== null) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+        }
+        pendingDeltaRef.current = null;
+        setAborting(false);
+        setClockMs(Date.now());
+        if (event.sessionId === snapshotRef.current.sessionId) {
+          applySnapshot(event.snapshot);
+        }
+        return;
+      }
+      if (event.sessionId !== snapshotRef.current.sessionId) {
+        return;
+      }
+      const current = snapshotRef.current;
+      const question = current.questions.find((entry) => entry.id === event.questionId);
+      const attempt = question?.attempts.find((entry) => entry.id === event.attemptId);
+      if (!attempt || event.seq <= attempt.deltaSeq) {
+        return;
+      }
+      const pending = pendingDeltaRef.current;
+      if (attempt.text.length === 0 && pending === null) {
+        applyDeltaNow(
+          event.sessionId,
+          event.questionId,
+          event.attemptId,
+          event.seq,
+          event.delta,
+        );
+        return;
+      }
+      if (
+        pending &&
+        (pending.questionId !== event.questionId || pending.attemptId !== event.attemptId)
+      ) {
+        flushPendingDelta();
+      }
+      const currentPending = pendingDeltaRef.current;
+      if (currentPending) {
+        currentPending.chunks.push({ seq: event.seq, delta: event.delta });
+      } else {
+        pendingDeltaRef.current = {
+          sessionId: event.sessionId,
+          questionId: event.questionId,
+          attemptId: event.attemptId,
+          chunks: [{ seq: event.seq, delta: event.delta }],
+        };
+      }
+      schedulePendingFlush();
+    },
+    [applyDeltaNow, applySnapshot, flushPendingDelta, schedulePendingFlush],
+  );
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => composerRef.current?.focus(), 0);
+    return () => window.clearTimeout(timer);
+  }, [focusSignal]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+      }
+      pendingDeltaRef.current = null;
+      channelRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "hidden") {
+        return;
+      }
+      pausedRef.current = true;
+      setPaused(true);
+      const current = snapshotRef.current;
+      if (current.activeAttemptId) {
+        void invoke<void>("abort_answer", {
+          sessionId: current.sessionId,
+          attemptId: current.activeAttemptId,
+        }).catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, []);
+
+  useEffect(() => {
+    if (noteEditingQuestionId) {
+      const timer = window.setTimeout(() => noteInputRef.current?.focus(), 0);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [noteEditingQuestionId]);
+
+  useEffect(() => {
+    if (customLanguageMode) {
+      const timer = window.setTimeout(() => customLanguageInputRef.current?.focus(), 0);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [customLanguageMode]);
+
+  useEffect(() => {
+    if (!highlightAttemptId) {
+      return undefined;
+    }
+    const element = document.getElementById(`attempt-${highlightAttemptId}`);
+    element?.scrollIntoView({ block: "center", behavior: "smooth" });
+    const timer = window.setTimeout(() => setHighlightAttemptId(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [highlightAttemptId]);
+
+  const hasRetryDelay = useMemo(
+    () =>
+      snapshot.questions.some((question) =>
+        question.attempts.some(
+          (attempt) =>
+            attempt.retryAvailableAtMs !== null &&
+            attempt.retryAvailableAtMs > clockMs,
+        ),
+      ),
+    [snapshot.questions, clockMs],
+  );
+
+  useEffect(() => {
+    if (!hasRetryDelay) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => setClockMs(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [hasRetryDelay]);
+
+  const updateScrollState = useCallback(() => {
+    const element = scrollRef.current;
+    if (!element) {
+      return;
+    }
+    const near =
+      element.scrollHeight - element.scrollTop - element.clientHeight < 72;
+    nearBottomRef.current = near;
+    setShowJump(!near && element.scrollHeight > element.clientHeight + 4);
+  }, []);
+
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element) {
+      return;
+    }
+    if (showEarlierPreserveRef.current) {
+      const saved = showEarlierPreserveRef.current;
+      showEarlierPreserveRef.current = null;
+      element.scrollTop = saved.top + (element.scrollHeight - saved.height);
+      return;
+    }
+    if (nearBottomRef.current) {
+      element.scrollTop = element.scrollHeight;
+    }
+  }, [snapshot, visibleQuestionCount]);
+
+  const runSnapshotCommand = useCallback(
+    async (
+      command: string,
+      args: Record<string, unknown>,
+      onError?: (message: string) => void,
+    ): Promise<SessionSnapshot | null> => {
+      const current = snapshotRef.current;
+      try {
+        const next = await invoke<SessionSnapshot>(command, {
+          ...args,
+          sessionId: current.sessionId,
+          baseRevision: current.revision,
+        });
+        applySnapshot(next);
+        return next;
+      } catch (error: unknown) {
+        const message = errorText(error, "The session could not be updated.");
+        if (onError) {
+          onError(message);
+        } else {
+          setComposerError(message);
+        }
+        return null;
+      }
+    },
+    [applySnapshot],
+  );
+
+  const submitQuestion = async (
+    textOverride?: string,
+    allowPersonalInProblemOnly = false,
+  ) => {
+    const current = snapshotRef.current;
+    if (current.activeAttemptId) {
+      setComposerError("Abort the current answer before sending another question.");
+      return;
+    }
+    if (sendingRef.current) {
+      return;
+    }
+    const raw = textOverride ?? draft;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+    const codingType =
+      current.interviewType === "coding" || current.interviewType === "technical";
+    let replyTargetInput: ReplyTargetInput | null = null;
+    if (codingType && replyTarget !== "auto") {
+      if (replyTarget === "new") {
+        replyTargetInput = { newTopic: true, topicId: null };
+      } else {
+        replyTargetInput = { newTopic: false, topicId: replyTarget };
+      }
+    }
+    sendingRef.current = true;
+    setSending(true);
+    setComposerError(null);
+    setComposerNotice(null);
+    setActivePrompt(null);
+    const channel = new Channel<AnswerChannelEvent>();
+    channel.onmessage = handleChannelEvent;
+    channelRef.current = channel;
+    try {
+      const outcome = await invoke<SendQuestionOutcome>("send_question", {
+        sessionId: current.sessionId,
+        text: trimmed,
+        replyTarget: replyTargetInput,
+        linkedCode: linkedCode
+          ? {
+              questionId: linkedCode.questionId,
+              attemptId: linkedCode.attemptId,
+              blockIndex: linkedCode.blockIndex,
+            }
+          : null,
+        baseRevision: current.revision,
+        allowPersonalInProblemOnly,
+        channel,
+      });
+      if (outcome.status === "accepted") {
+        setDraft((current) =>
+          current === raw || current.trim() === trimmed ? "" : current,
+        );
+        setLinkedCode((current) =>
+          current &&
+          linkedCode &&
+          current.attemptId === linkedCode.attemptId &&
+          current.blockIndex === linkedCode.blockIndex
+            ? null
+            : current,
+        );
+        setReplyTarget("auto");
+        setActivePrompt(null);
+      } else {
+        setActivePrompt(outcome.prompt ?? null);
+        setComposerError(outcome.message ?? "The message was not sent.");
+      }
+    } catch (error: unknown) {
+      setComposerError(errorText(error, "The message could not be sent."));
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const handleRetry = async (questionId: string) => {
+    const current = snapshotRef.current;
+    if (current.activeAttemptId || sendingRef.current) {
+      return;
+    }
+    sendingRef.current = true;
+    setSending(true);
+    setComposerError(null);
+    setComposerNotice(null);
+    setActivePrompt(null);
+    const channel = new Channel<AnswerChannelEvent>();
+    channel.onmessage = handleChannelEvent;
+    channelRef.current = channel;
+    try {
+      await invoke<void>("retry_answer", {
+        sessionId: current.sessionId,
+        questionId,
+        baseRevision: current.revision,
+        channel,
+      });
+    } catch (error: unknown) {
+      setComposerError(errorText(error, "The answer could not be retried."));
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const handleAbort = useCallback(() => {
+    const current = snapshotRef.current;
+    const attemptId = current.activeAttemptId;
+    if (!attemptId) {
+      return;
+    }
+    setAborting(true);
+    setComposerError(null);
+    void invoke<void>("abort_answer", {
+      sessionId: current.sessionId,
+      attemptId,
+    }).catch((error: unknown) => {
+      setAborting(false);
+      setComposerError(errorText(error, "The answer could not be stopped."));
+    });
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.repeat || event.defaultPrevented) {
+        return;
+      }
+      if (shortcutsPanelOpen) {
+        return;
+      }
+      if (modelDialogOpen) {
+        event.preventDefault();
+        setModelDialogOpen(false);
+        return;
+      }
+      if (reviewDialogOpen) {
+        event.preventDefault();
+        if (!reviewBusy) {
+          setReviewDialogOpen(false);
+        }
+        return;
+      }
+      const target = event.target;
+      if (target instanceof Element && target.closest("[data-escape-owner]")) {
+        return;
+      }
+      if (noteEditingQuestionId !== null) {
+        event.preventDefault();
+        setNoteEditingQuestionId(null);
+        setNoteDraft("");
+        return;
+      }
+      if (snapshotRef.current.activeAttemptId) {
+        event.preventDefault();
+        handleAbort();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [
+    shortcutsPanelOpen,
+    modelDialogOpen,
+    reviewDialogOpen,
+    reviewBusy,
+    noteEditingQuestionId,
+    handleAbort,
+  ]);
+
+  const handleEndSession = async () => {
+    if (ending) {
+      return;
+    }
+    setEnding(true);
+    setComposerError(null);
+    try {
+      await invoke<void>("end_session", {
+        sessionId: snapshotRef.current.sessionId,
+      });
+      onSessionEnded();
+    } catch (error: unknown) {
+      setEnding(false);
+      setComposerError(errorText(error, "The session could not be ended."));
+    }
+  };
+
+  const openNoteEditor = (questionId: string) => {
+    const question = snapshotRef.current.questions.find((entry) => entry.id === questionId);
+    setNoteDraft(question?.note?.text ?? "");
+    setNoteError(null);
+    setNoteEditingQuestionId(questionId);
+    void invoke<void>("begin_note_edit", {
+      sessionId: snapshotRef.current.sessionId,
+    }).catch(() => {});
+  };
+
+  const closeNoteEditor = () => {
+    setNoteEditingQuestionId(null);
+    setNoteDraft("");
+  };
+
+  const handleSaveNote = async (questionId: string) => {
+    if (noteSaving) {
+      return;
+    }
+    if (noteDraft.trim().length === 0) {
+      setNoteError({ questionId, message: "Enter a short note." });
+      return;
+    }
+    setNoteSaving(true);
+    setNoteError(null);
+    try {
+      const next = await runSnapshotCommand(
+        "save_i_said",
+        { questionId, text: noteDraft },
+        (message) => setNoteError({ questionId, message }),
+      );
+      if (next) {
+        setNoteEditingQuestionId(null);
+        setNoteDraft("");
+        setActivePrompt(null);
+        setComposerNotice(
+          "Note saved locally. It may be included in future eligible requests; saving sends no request.",
+        );
+      }
+    } finally {
+      setNoteSaving(false);
+    }
+  };
+
+  const handleRemoveNote = async (questionId: string) => {
+    if (noteSaving) {
+      return;
+    }
+    setNoteSaving(true);
+    setNoteError(null);
+    try {
+      const next = await runSnapshotCommand(
+        "remove_i_said",
+        { questionId },
+        (message) => setNoteError({ questionId, message }),
+      );
+      if (next) {
+        if (noteEditingQuestionId === questionId) {
+          closeNoteEditor();
+        }
+        setActivePrompt(null);
+        setComposerNotice("I said note removed locally.");
+      }
+    } finally {
+      setNoteSaving(false);
+    }
+  };
+
+  const handleConfirmAnswer = async (questionId: string, attemptId: string) => {
+    if (confirmingAttemptId) {
+      return;
+    }
+    setConfirmingAttemptId(attemptId);
+    setNoteError(null);
+    try {
+      const next = await runSnapshotCommand(
+        "confirm_used_answer",
+        { questionId, attemptId },
+        (message) => setNoteError({ questionId, message }),
+      );
+      if (next) {
+        setActivePrompt(null);
+        setComposerNotice(
+          "Saved as a confirmed I said note linked to this suggestion. It may be included in future eligible requests.",
+        );
+      }
+    } finally {
+      setConfirmingAttemptId(null);
+    }
+  };
+
+  const handleProjectChange = async (projectId: string) => {
+    setComposerError(null);
+    setConflictActionError(null);
+    const next = await runSnapshotCommand("select_session_project", {
+      projectId: projectId.length > 0 ? projectId : null,
+    });
+    if (next) {
+      setConflictProjectPickerOpen(false);
+      setActivePrompt(null);
+      setComposerNotice("Project selection updated. Review your message and send again.");
+    }
+  };
+
+  const handleTechnologyChoice = async (projectId: string, technology: string) => {
+    setComposerError(null);
+    const next = await runSnapshotCommand("set_project_technology_choice", {
+      projectId,
+      technology,
+    });
+    if (next) {
+      setActivePrompt(null);
+      setComposerNotice("Technology focus saved. Review your message and send again.");
+    }
+  };
+
+  const handleClearTechnologyChoice = async (projectId: string) => {
+    setComposerError(null);
+    const next = await runSnapshotCommand("set_project_technology_choice", {
+      projectId,
+      technology: null,
+    });
+    if (next) {
+      setActivePrompt(null);
+      setComposerNotice("Technology focus cleared.");
+    }
+  };
+
+  const handleAddCorrection = async (
+    projectId: string,
+    text: string,
+    onSuccess?: () => void,
+    onError?: (message: string) => void,
+  ) => {
+    const reportError = onError ?? ((message: string) => setConflictActionError(message));
+    if (text.trim().length === 0) {
+      reportError("Enter the corrected project fact.");
+      return null;
+    }
+    setComposerError(null);
+    setConflictActionError(null);
+    const next = await runSnapshotCommand(
+      "add_project_correction",
+      { projectId, text },
+      reportError,
+    );
+    if (next) {
+      if (onSuccess) {
+        onSuccess();
+      }
+      setConflictCorrectionOpen(false);
+      setConflictCorrectionText("");
+      setContextCorrectionText("");
+      setActivePrompt(null);
+      setComposerNotice(
+        "Project fact corrected for this session. The original résumé source is preserved; Undo is available.",
+      );
+    }
+    return next;
+  };
+
+  const handleUndoCorrection = async (correctionId: string) => {
+    setComposerError(null);
+    setConflictActionError(null);
+    const next = await runSnapshotCommand("undo_project_correction", { correctionId });
+    if (next) {
+      setActivePrompt(null);
+      setComposerNotice("Correction undone. The original résumé fact applies again.");
+    }
+  };
+
+  const handleAcknowledgeConflict = async (fingerprint: string) => {
+    setComposerError(null);
+    setConflictActionError(null);
+    const next = await runSnapshotCommand(
+      "acknowledge_grounding_conflict",
+      { fingerprint },
+      (message) => setConflictActionError(message),
+    );
+    if (next) {
+      setActivePrompt(null);
+      setComposerNotice(
+        "Conflict acknowledged. Both sources will be included; clarify in your message before sending.",
+      );
+    }
+  };
+
+  const handleSavePromptNote = async (questionId: string) => {
+    if (promptNoteSaving) {
+      return;
+    }
+    if (promptNoteDraft.trim().length === 0) {
+      setComposerError("Enter a short note.");
+      return;
+    }
+    setPromptNoteSaving(true);
+    setComposerError(null);
+    try {
+      const next = await runSnapshotCommand("save_i_said", {
+        questionId,
+        text: promptNoteDraft,
+      });
+      if (next) {
+        setPromptNoteDraft("");
+        setActivePrompt(null);
+        setComposerNotice("I said note saved locally. Review your message and send again.");
+      }
+    } finally {
+      setPromptNoteSaving(false);
+    }
+  };
+
+  const handleStartScopeWidening = async () => {
+    setComposerError(null);
+    try {
+      const documents = await invoke<SessionReviewDocuments>("get_session_review_documents", {
+        sessionId: snapshotRef.current.sessionId,
+      });
+      setReviewDocs(documents);
+      setReviewResumeChecked(false);
+      setReviewJdChecked(false);
+      setReviewError(null);
+      setReviewDialogOpen(true);
+    } catch (error: unknown) {
+      setComposerError(
+        errorText(error, "The reviewed documents could not be opened for review."),
+      );
+    }
+  };
+
+  const handleWidenScope = async () => {
+    if (reviewBusy) {
+      return;
+    }
+    setReviewBusy(true);
+    setReviewError(null);
+    try {
+      const next = await invoke<SessionSnapshot>("widen_session_scope", {
+        sessionId: snapshotRef.current.sessionId,
+        resumeReviewed: reviewResumeChecked,
+        jobDescriptionReviewed: reviewJdChecked,
+        baseRevision: snapshotRef.current.revision,
+      });
+      applySnapshot(next);
+      setReviewDialogOpen(false);
+      setActivePrompt(null);
+      setComposerNotice(
+        "Scope changed to Interview context. Future answer requests include the reviewed résumé and job description. Review your message and send again.",
+      );
+    } catch (error: unknown) {
+      setReviewError(errorText(error, "The scope could not be changed."));
+    } finally {
+      setReviewBusy(false);
+    }
+  };
+
+  const handleResponseModeChange = async (mode: ResponseMode) => {
+    setComposerError(null);
+    await runSnapshotCommand("set_response_override", { mode });
+  };
+
+  const handleLanguageSelect = async (value: string) => {
+    setComposerError(null);
+    if (value === "custom") {
+      setCustomLanguageMode(true);
+      setCustomLanguageDraft(snapshotRef.current.codeLanguagePreference ?? "");
+      return;
+    }
+    setCustomLanguageMode(false);
+    const language = value === "auto" ? null : value;
+    await runSnapshotCommand("set_session_language", { language });
+  };
+
+  const handleSaveCustomLanguage = async () => {
+    const value = customLanguageDraft.trim();
+    setComposerError(null);
+    const next = await runSnapshotCommand("set_session_language", {
+      language: value.length > 0 ? value : null,
+    });
+    if (next) {
+      setCustomLanguageMode(false);
+    }
+  };
+
+  const handlePreferLowLatency = async (enabled: boolean) => {
+    setComposerError(null);
+    await runSnapshotCommand("set_prefer_low_latency", { enabled });
+  };
+
+  const handleGeminiThinking = async (setting: GeminiThinkingSetting) => {
+    setComposerError(null);
+    await runSnapshotCommand("set_gemini_thinking", { setting });
+  };
+
+  const handleUseCode = useCallback(
+    (
+      questionId: string,
+      attemptId: string,
+      blockIndex: number,
+      language: string | null,
+      code: string,
+    ) => {
+      setLinkedCode({ questionId, attemptId, blockIndex, language, code });
+      setComposerError(null);
+      setComposerNotice(
+        "Code selected for the next draft. Selecting it authorizes reference to that snippet only.",
+      );
+      composerRef.current?.focus();
+    },
+    [],
+  );
+
+  const handleEditQuestion = (question: QuestionRecord) => {
+    setDraft(question.text);
+    setLinkedCode(null);
+    setComposerError(null);
+    setActivePrompt(null);
+    setComposerNotice("Editing the question. Sending creates a new question.");
+    window.setTimeout(() => composerRef.current?.focus(), 0);
+  };
+
+  const handleJumpToLatest = () => {
+    const element = scrollRef.current;
+    if (!element) {
+      return;
+    }
+    nearBottomRef.current = true;
+    setShowJump(false);
+    element.scrollTop = element.scrollHeight;
+  };
+
+  const handleShowEarlierQuestions = () => {
+    const element = scrollRef.current;
+    if (element) {
+      showEarlierPreserveRef.current = {
+        height: element.scrollHeight,
+        top: element.scrollTop,
+      };
+    }
+    setVisibleQuestionCount((value) => value + 40);
+  };
+
+  const visibleQuestions =
+    snapshot.questions.length > visibleQuestionCount
+      ? snapshot.questions.slice(snapshot.questions.length - visibleQuestionCount)
+      : snapshot.questions;
+  const hiddenQuestionCount = snapshot.questions.length - visibleQuestions.length;
+
+  const activeLookup = findActiveAttempt(snapshot);
+  const activeAttempt = activeLookup?.attempt ?? null;
+  const lastAttempt = findLastAttempt(snapshot);
+  let statusText = "Ready";
+  if (aborting && snapshot.activeAttemptId) {
+    statusText = "Stopping…";
+  } else if (activeAttempt) {
+    statusText =
+      activeAttempt.status === "streaming" || activeAttempt.text.length > 0
+        ? "Streaming"
+        : "Starting";
+  } else if (lastAttempt) {
+    if (lastAttempt.status === "stopped") {
+      statusText = "Stopped";
+    } else if (lastAttempt.status === "failed") {
+      statusText = "Failed";
+    } else if (lastAttempt.status === "incomplete") {
+      statusText = "Incomplete";
+    }
+  }
+
+  const codingType =
+    snapshot.interviewType === "coding" || snapshot.interviewType === "technical";
+  const languagePref = snapshot.codeLanguagePreference;
+  const languageIsStandard =
+    languagePref !== null && STANDARD_LANGUAGES.includes(languagePref);
+  const languageSelectValue =
+    languagePref === null
+      ? "auto"
+      : languageIsStandard
+        ? languagePref
+        : "custom";
+  const selectedLanguageValue = customLanguageMode ? "custom" : languageSelectValue;
+  const showCustomLanguage =
+    customLanguageMode || languageSelectValue === "custom";
+  const conflict: GroundingConflict | null =
+    (activePrompt && activePrompt.kind === "conflict" ? activePrompt.conflict : null) ??
+    snapshot.groundingConflict;
+  const nonConflictPrompt =
+    activePrompt && activePrompt.kind !== "conflict" ? activePrompt : null;
+  const promptNoteQuestionId = nonConflictPrompt?.noteQuestionId ?? null;
+  const conflictAcknowledged = conflict?.acknowledged ?? false;
+
+  return (
+    <div className="session-shell">
+      <header className="session-header">
+        <div className="session-header-meta">
+          <span className="session-header-item">{providerLabel(snapshot.provider)}</span>
+          <span className="session-header-item session-model-name" title={snapshot.model.id}>
+            {snapshot.model.name}
+          </span>
+          <span className="session-header-item">
+            {interviewTypeLabel(snapshot.interviewType)}
+          </span>
+          <span className="session-header-item session-status" role="status">
+            {statusText}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="secondary-button session-end-button"
+          disabled={ending}
+          onClick={() => {
+            void handleEndSession();
+          }}
+        >
+          {ending ? "Ending..." : "End Session"}
+        </button>
+      </header>
+
+      <details className="session-context-panel">
+        <summary>Context &amp; settings</summary>
+        <div className="session-context-body">
+          <p className="setup-note">
+            Profile: <strong>{snapshot.profileDisplayName}</strong> · Scope:{" "}
+            <strong>{scopeLabel(snapshot.contextScope)}</strong> · Spoken language:{" "}
+            <strong>{snapshot.spokenLanguage}</strong>
+          </p>
+          <div className="session-context-row">
+            <span className="setup-note">
+              Model: <strong>{snapshot.model.name}</strong> ({snapshot.model.id})
+            </span>
+            <button
+              type="button"
+              className="secondary-button session-small-button"
+              onClick={() => setModelDialogOpen(true)}
+            >
+              Change model
+            </button>
+          </div>
+          {snapshot.projects.length > 0 ? (
+            <div className="session-context-row">
+              <label className="field-label" htmlFor="session-project-select">
+                Project
+                <select
+                  id="session-project-select"
+                  className="text-input select-input"
+                  value={snapshot.selectedProjectId ?? ""}
+                  onChange={(event) => {
+                    void handleProjectChange(event.currentTarget.value);
+                  }}
+                >
+                  <option value="">No project selected</option>
+                  {snapshot.projects.map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {project.name}
+                      {project.dates ? ` (${project.dates})` : ""}
+                      {project.technologies.length > 0
+                        ? ` · ${project.technologies.join(", ")}`
+                        : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {snapshot.selectedProjectTechnology && snapshot.selectedProjectId ? (
+                <div className="session-technology-focus">
+                  <span className="setup-note">
+                    Technology focus: <strong>{snapshot.selectedProjectTechnology}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => {
+                      if (snapshot.selectedProjectId) {
+                        void handleClearTechnologyChoice(snapshot.selectedProjectId);
+                      }
+                    }}
+                  >
+                    Clear
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {snapshot.selectedProjectId ? (
+            <form
+              className="session-correction-form"
+              data-escape-owner
+              onSubmit={(event) => {
+                event.preventDefault();
+                const selectedProjectId = snapshot.selectedProjectId;
+                if (selectedProjectId) {
+                  void handleAddCorrection(
+                    selectedProjectId,
+                    contextCorrectionText,
+                    undefined,
+                    (message) => setComposerError(message),
+                  );
+                }
+              }}
+            >
+              <label className="field-label" htmlFor="session-context-correction">
+                Correct selected project fact (session only; original source preserved)
+              </label>
+              <div className="session-inline-form">
+                <input
+                  id="session-context-correction"
+                  className="text-input"
+                  type="text"
+                  value={contextCorrectionText}
+                  onChange={(event) => setContextCorrectionText(event.currentTarget.value)}
+                  placeholder="e.g., Used MySQL for this project"
+                  disabled={sending}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setContextCorrectionText("");
+                      event.currentTarget.blur();
+                    }
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="secondary-button"
+                  disabled={contextCorrectionText.trim().length === 0}
+                >
+                  Save correction
+                </button>
+              </div>
+            </form>
+          ) : null}
+          {snapshot.corrections.length > 0 ? (
+            <ul className="session-correction-list" aria-label="Project corrections">
+              {snapshot.corrections.map((correction) => (
+                <li key={correction.id} className="session-correction-item">
+                  <div>
+                    <span className="said-label">Correction · {correction.projectName}</span>
+                    <p className="setup-note">{correction.text}</p>
+                    <details className="source-ref">
+                      <summary>Original résumé passage</summary>
+                      <pre className="source-passage">{correction.originalPassage}</pre>
+                    </details>
+                  </div>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => {
+                      void handleUndoCorrection(correction.id);
+                    }}
+                  >
+                    Undo
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {snapshot.provider === "openrouter" ? (
+            <div className="session-setting-block">
+              <label className="review-check">
+                <input
+                  type="checkbox"
+                  checked={snapshot.preferLowLatency}
+                  onChange={(event) => {
+                    void handlePreferLowLatency(event.currentTarget.checked);
+                  }}
+                />
+                Prefer low latency for OpenRouter requests
+              </label>
+              <p className="setup-note">
+                When enabled, OpenRouter receives provider.sort set to latency. Routing can
+                change price and endpoint; a preference is not a speed guarantee.
+              </p>
+            </div>
+          ) : null}
+          {snapshot.provider === "gemini" && snapshot.geminiThinkingSupported ? (
+            <div className="session-setting-block">
+              <label className="field-label" htmlFor="session-gemini-thinking">
+                Reasoning setting
+                <select
+                  id="session-gemini-thinking"
+                  className="text-input select-input"
+                  value={snapshot.geminiThinking}
+                  onChange={(event) => {
+                    void handleGeminiThinking(
+                      event.currentTarget.value as GeminiThinkingSetting,
+                    );
+                  }}
+                >
+                  <option value="provider_default">Provider default</option>
+                  <option value="low">Lower reasoning (low)</option>
+                </select>
+              </label>
+              <p className="setup-note">
+                Provider default is kept for coding. Lower reasoning may reduce answer
+                quality and can change speed. The chosen setting stays stable for comparisons
+                unless you change it.
+              </p>
+            </div>
+          ) : null}
+          <p className="setup-note">
+            Session memory: {formatBytes(snapshot.memory.usedBytes)} of{" "}
+            {formatBytes(snapshot.memory.limitBytes)} in RAM. Ending the session releases
+            documents, answers, notes, drafts and keys held in memory.
+          </p>
+          <p className="setup-note">
+            Answer requests go to {providerLabel(snapshot.provider)} with interview type,
+            answer settings, scoped history and current question
+            {snapshot.contextScope === "interview_context"
+              ? ", plus the reviewed résumé and job description, corrections and notes."
+              : "; Problem only omits résumé, job description, personal facts and notes."}
+          </p>
+        </div>
+      </details>
+
+      {snapshot.memory.warning ? (
+        <div className="session-memory-warning" role="alert">
+          <span>
+            {snapshot.memory.exceeded
+              ? "The session reached its in-memory limit. Existing text is preserved; end the session to release memory."
+              : "Session memory is near its in-memory limit. Existing text is preserved; end the session to release memory."}
+          </span>
+          <button
+            type="button"
+            className="text-button"
+            disabled={ending}
+            onClick={() => {
+              void handleEndSession();
+            }}
+          >
+            End Session
+          </button>
+        </div>
+      ) : null}
+
+      <div className="session-body">
+        <div
+          className="session-scroll"
+          ref={scrollRef}
+          onScroll={updateScrollState}
+          onDragOver={(event) => event.preventDefault()}
+          onDrop={(event) => event.preventDefault()}
+        >
+          <div className="session-column">
+            {snapshot.questions.length === 0 ? (
+              <p className="session-empty">
+                Manual chat is active. Type a question and press Enter. No microphone or
+                listening is active in this phase.
+              </p>
+            ) : null}
+            {hiddenQuestionCount > 0 ? (
+              <button
+                type="button"
+                className="text-button show-earlier-button"
+                onClick={handleShowEarlierQuestions}
+              >
+                Show {hiddenQuestionCount} earlier question
+                {hiddenQuestionCount === 1 ? "" : "s"}
+              </button>
+            ) : null}
+            {visibleQuestions.map((question) => {
+              const latestAttemptIndex = question.attempts.length - 1;
+              const lastSuggestion = lastCompletedProviderAttemptBefore(
+                snapshot.questions,
+                question.id,
+              );
+              return (
+                <article className="session-question" key={question.id}>
+                  <div className="question-head">
+                    <span className="reading-label">Question</span>
+                    <span className="question-meta">
+                      {question.id} · {question.topicId}
+                      {question.replyToIds.length > 0
+                        ? ` · replies to ${question.replyToIds.join(", ")}`
+                        : ""}
+                    </span>
+                  </div>
+                  <div className="question-text">{question.text}</div>
+
+                  <div className="said-row">
+                    {noteEditingQuestionId === question.id ? (
+                      <form
+                        className="said-editor"
+                        data-escape-owner
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void handleSaveNote(question.id);
+                        }}
+                      >
+                        <div className="said-editor-row">
+                          <input
+                            ref={noteInputRef}
+                            className="text-input said-input"
+                            type="text"
+                            value={noteDraft}
+                            onChange={(event) => {
+                              setNoteDraft(event.currentTarget.value);
+                              setNoteError(null);
+                            }}
+                            placeholder="Short note, e.g., MySQL"
+                            aria-label={`I said note for ${question.id}`}
+                            disabled={noteSaving}
+                            maxLength={1000}
+                            onKeyDown={(event) => {
+                              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                                if (event.key === "Enter") {
+                                  event.preventDefault();
+                                }
+                                return;
+                              }
+                              if (event.key === "Escape") {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                closeNoteEditor();
+                              }
+                            }}
+                          />
+                          <button
+                            type="submit"
+                            className="primary-button primary-button-small"
+                            disabled={noteSaving}
+                          >
+                            {noteSaving ? "Saving..." : "Save"}
+                          </button>
+                          <button
+                            type="button"
+                            className="text-button"
+                            disabled={noteSaving}
+                            onClick={closeNoteEditor}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                        <p className="said-hint">
+                          Saving updates this session&apos;s context locally without sending a
+                          request. The note may be included in future eligible requests.
+                        </p>
+                      </form>
+                    ) : question.note ? (
+                      <div className="said-note">
+                        <span className="said-label">I said · {question.id}</span>
+                        <span className="said-text">{question.note.text}</span>
+                        {question.note.source === "confirmed_suggestion" ? (
+                          <span className="said-source">
+                            confirmed from suggestion
+                            {question.note.linkedAttemptId
+                              ? ` ${question.note.linkedAttemptId}`
+                              : ""}
+                          </span>
+                        ) : null}
+                        <div className="said-actions">
+                          <button
+                            type="button"
+                            className="text-button"
+                            disabled={noteSaving}
+                            onClick={() => openNoteEditor(question.id)}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            className="text-button"
+                            disabled={noteSaving}
+                            onClick={() => {
+                              void handleRemoveNote(question.id);
+                            }}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="text-button said-trigger"
+                        onClick={() => openNoteEditor(question.id)}
+                      >
+                        I said…
+                      </button>
+                    )}
+                    {noteError && noteError.questionId === question.id ? (
+                      <p className="form-error" role="alert">
+                        {noteError.message}
+                      </p>
+                    ) : null}
+                  </div>
+
+                  {question.attempts.map((attempt, attemptIndex) => {
+                    const isLatest = attemptIndex === latestAttemptIndex;
+                    const isConfirmed =
+                      question.note?.source === "confirmed_suggestion" &&
+                      question.note.linkedAttemptId === attempt.id;
+                    const retryRemaining = attempt.retryAvailableAtMs
+                      ? Math.max(
+                          0,
+                          Math.ceil((attempt.retryAvailableAtMs - clockMs) / 1000),
+                        )
+                      : 0;
+                    const canAct =
+                      isLatest &&
+                      !snapshot.activeAttemptId &&
+                      (attempt.status === "stopped" ||
+                        attempt.status === "failed" ||
+                        attempt.status === "incomplete" ||
+                        (attempt.status === "completed" && attempt.contextChanged));
+                    const localLastSuggestion =
+                      attempt.origin === "local_notice" ? lastSuggestion : null;
+                    const trimmedClass =
+                      highlightAttemptId === attempt.id ? " is-highlighted" : "";
+                    return (
+                      <section
+                        id={`attempt-${attempt.id}`}
+                        key={attempt.id}
+                        className={`attempt-card status-${attempt.status}${trimmedClass}`}
+                      >
+                        <div className="attempt-head">
+                          <span className="reading-label">
+                            {attempt.origin === "local_notice"
+                              ? "Local notice"
+                              : "Suggested answer"}
+                          </span>
+                          <span className="attempt-meta">
+                            {attempt.id} · {attemptStatusLabel(attempt.status)}
+                            {attempt.modelName ? ` · ${attempt.modelName}` : ""}
+                          </span>
+                        </div>
+                        <div className="attempt-badges">
+                          {attempt.status === "starting" ||
+                          attempt.status === "streaming" ? (
+                            <span className="attempt-badge">Partial output</span>
+                          ) : null}
+                          {attempt.contextChanged ? (
+                            <span className="attempt-badge">Context changed</span>
+                          ) : null}
+                          {attempt.responseMode !== "auto" ? (
+                            <span className="attempt-badge">
+                              Format: {RESPONSE_MODE_LABELS[attempt.responseMode]}
+                            </span>
+                          ) : null}
+                          {attempt.origin === "local_notice" ? (
+                            <span className="attempt-badge">No provider request</span>
+                          ) : null}
+                          {attempt.status === "completed" &&
+                          attempt.origin === "provider" ? (
+                            <span className="attempt-badge">Completed suggestion</span>
+                          ) : null}
+                        </div>
+                        {attempt.text.length > 0 ? (
+                          <AnswerMarkdown
+                            text={attempt.text}
+                            completed={
+                              attempt.status === "completed" &&
+                              attempt.origin === "provider"
+                            }
+                            questionId={question.id}
+                            attemptId={attempt.id}
+                            onUseCode={handleUseCode}
+                          />
+                        ) : attempt.status === "starting" ||
+                          attempt.status === "streaming" ? (
+                          <p className="attempt-waiting" role="status">
+                            Waiting for visible text…
+                          </p>
+                        ) : null}
+                        {attempt.message ? (
+                          <p
+                            className="attempt-message"
+                            role={attempt.status === "failed" ? "alert" : "status"}
+                          >
+                            {attempt.message}
+                          </p>
+                        ) : null}
+                        {attempt.sources.length > 0 ? (
+                          <div className="attempt-sources" aria-label="Sources">
+                            {attempt.sources.map((source, sourceIndex) => (
+                              <details
+                                className="source-ref"
+                                key={`${source.id}-${sourceIndex}`}
+                              >
+                                <summary>{source.label}</summary>
+                                <pre className="source-passage">{source.exactText}</pre>
+                              </details>
+                            ))}
+                          </div>
+                        ) : null}
+                        <div className="attempt-actions">
+                          {attempt.status === "completed" &&
+                          attempt.origin === "provider" ? (
+                            isConfirmed ? (
+                              <span className="said-confirmed">
+                                Used as I said · {question.id}
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="text-button"
+                                disabled={confirmingAttemptId !== null}
+                                onClick={() => {
+                                  void handleConfirmAnswer(question.id, attempt.id);
+                                }}
+                              >
+                                {confirmingAttemptId === attempt.id
+                                  ? "Saving..."
+                                  : "I used this answer"}
+                              </button>
+                            )
+                          ) : null}
+                          {localLastSuggestion ? (
+                            <button
+                              type="button"
+                              className="text-button"
+                              onClick={() => setHighlightAttemptId(localLastSuggestion.id)}
+                            >
+                              Show last suggestion
+                            </button>
+                          ) : null}
+                          {canAct ? (
+                            <>
+                              <button
+                                type="button"
+                                className="secondary-button attempt-action-button"
+                                disabled={
+                                  retryRemaining > 0 || Boolean(snapshot.activeAttemptId) || sending
+                                }
+                                onClick={() => {
+                                  void handleRetry(question.id);
+                                }}
+                              >
+                                {attempt.status === "completed" && attempt.contextChanged
+                                  ? retryRemaining > 0
+                                    ? `Regenerate in ${retryRemaining}s`
+                                    : "Regenerate"
+                                  : retryRemaining > 0
+                                    ? `Retry in ${retryRemaining}s`
+                                    : "Retry"}
+                              </button>
+                              <button
+                                type="button"
+                                className="text-button"
+                                onClick={() => handleEditQuestion(question)}
+                              >
+                                Edit
+                              </button>
+                              {(attempt.status === "failed" ||
+                                attempt.status === "incomplete") &&
+                              attempt.errorCode !== "memory_limit" ? (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  onClick={() => setModelDialogOpen(true)}
+                                >
+                                  Choose another model
+                                </button>
+                              ) : null}
+                            </>
+                          ) : null}
+                        </div>
+                      </section>
+                    );
+                  })}
+                </article>
+              );
+            })}
+          </div>
+        </div>
+        {showJump ? (
+          <button
+            type="button"
+            className="jump-to-latest"
+            onClick={handleJumpToLatest}
+          >
+            Jump to latest
+          </button>
+        ) : null}
+      </div>
+
+      <div
+        className="composer"
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={(event) => event.preventDefault()}
+      >
+        {composerNotice ? (
+          <p className="composer-notice" role="status">
+            {composerNotice}
+          </p>
+        ) : null}
+        {composerError ? (
+          <div className="composer-error-block">
+            <p className="form-error" role="alert">
+              {composerError}
+            </p>
+            {/model/i.test(composerError) && !snapshot.activeAttemptId ? (
+              <div className="composer-error-actions">
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setModelDialogOpen(true)}
+                >
+                  Choose another model
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {conflict ? (
+          <div className="grounding-panel conflict-panel" role="status">
+            <p className="grounding-title">
+              <strong>Project fact conflict</strong>
+            </p>
+            {activePrompt?.kind === "conflict" ? (
+              <p className="setup-note">{activePrompt.message}</p>
+            ) : null}
+            <div className="conflict-sources">
+              <div>
+                <span className="said-label">{conflict.resumeLabel}</span>
+                <pre className="source-passage">{conflict.resumePassage}</pre>
+              </div>
+              <div>
+                <span className="said-label">{conflict.noteLabel}</span>
+                <p className="setup-note">{conflict.noteText}</p>
+              </div>
+            </div>
+            <p className="setup-note">
+              The résumé documents {conflict.documentedTechnology} for {conflict.projectName},
+              while your I said note reports &ldquo;{conflict.noteText}&rdquo;. Use the note to
+              interpret what you said, and resolve the disputed fact before sending.
+            </p>
+            {conflictAcknowledged ? (
+              <div className="conflict-acknowledged">
+                <p className="setup-note">
+                  Clarification acknowledged. Both sources will be included and the disputed
+                  fact will not be claimed as documented experience.
+                </p>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    setDraft(conflict.clarificationDraft);
+                    setComposerError(null);
+                    window.setTimeout(() => composerRef.current?.focus(), 0);
+                  }}
+                >
+                  Insert clarification draft
+                </button>
+              </div>
+            ) : null}
+            <div className="conflict-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => {
+                  setConflictProjectPickerOpen((value) => !value);
+                  setConflictCorrectionOpen(false);
+                }}
+              >
+                Different project
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => {
+                  setConflictCorrectionOpen((value) => !value);
+                  setConflictProjectPickerOpen(false);
+                }}
+              >
+                Correct project fact
+              </button>
+              {!conflictAcknowledged ? (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    void handleAcknowledgeConflict(conflict.fingerprint);
+                  }}
+                >
+                  Help me clarify
+                </button>
+              ) : null}
+            </div>
+            {conflictProjectPickerOpen ? (
+              <div className="session-inline-form">
+                <select
+                  className="text-input select-input"
+                  aria-label="Choose a different project"
+                  defaultValue=""
+                  onChange={(event) => {
+                    const value = event.currentTarget.value;
+                    if (value.length > 0) {
+                      void handleProjectChange(value);
+                    }
+                  }}
+                >
+                  <option value="" disabled>
+                    Choose a project…
+                  </option>
+                  {snapshot.projects.map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {project.name}
+                      {project.technologies.length > 0
+                        ? ` · ${project.technologies.join(", ")}`
+                        : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
+            {conflictCorrectionOpen ? (
+              <form
+                className="session-inline-form"
+                data-escape-owner
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleAddCorrection(
+                    conflict.projectId,
+                    conflictCorrectionText,
+                    undefined,
+                    (message) => setConflictActionError(message),
+                  );
+                }}
+              >
+                <input
+                  className="text-input"
+                  type="text"
+                  value={conflictCorrectionText}
+                  onChange={(event) => {
+                    setConflictCorrectionText(event.currentTarget.value);
+                    setConflictActionError(null);
+                  }}
+                  placeholder={`Corrected fact for ${conflict.projectName}`}
+                  aria-label="Corrected project fact"
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setConflictCorrectionOpen(false);
+                    }
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="secondary-button"
+                  disabled={conflictCorrectionText.trim().length === 0}
+                >
+                  Save correction
+                </button>
+              </form>
+            ) : null}
+            {conflictActionError ? (
+              <p className="form-error" role="alert">
+                {conflictActionError}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
+        {nonConflictPrompt ? (
+          <div className="grounding-panel" role="status">
+            <p className="grounding-title">
+              <strong>
+                {nonConflictPrompt.kind === "scope_choice"
+                  ? "Context scope check"
+                  : nonConflictPrompt.kind === "ask_database"
+                    ? "Clarify reported experience"
+                    : nonConflictPrompt.kind === "technology_choice"
+                      ? "Choose a technology"
+                      : nonConflictPrompt.kind === "project_choice"
+                        ? "Choose a project"
+                        : "Choose Reply to"}
+              </strong>
+            </p>
+            <p className="setup-note">{nonConflictPrompt.message}</p>
+            {nonConflictPrompt.kind === "reply_to" ? (
+              <div className="conflict-actions">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => replySelectRef.current?.focus()}
+                >
+                  Choose in Reply to
+                </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setActivePrompt(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            ) : null}
+            {nonConflictPrompt.kind === "project_choice" ? (
+              <div className="choice-list">
+                {nonConflictPrompt.projectChoices.map((project) => (
+                  <button
+                    key={project.id}
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => {
+                      void handleProjectChange(project.id);
+                    }}
+                  >
+                    {project.name}
+                    {project.dates ? ` · ${project.dates}` : ""}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setActivePrompt(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : null}
+            {nonConflictPrompt.kind === "technology_choice" &&
+            nonConflictPrompt.projectId ? (
+              <div className="choice-list">
+                {nonConflictPrompt.technologyChoices.map((technology) => (
+                  <button
+                    key={technology}
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => {
+                      void handleTechnologyChoice(nonConflictPrompt.projectId ?? "", technology);
+                    }}
+                  >
+                    {technology}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setActivePrompt(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : null}
+            {nonConflictPrompt.kind === "ask_database" ? (
+              promptNoteQuestionId ? (
+                <form
+                  className="session-inline-form"
+                  data-escape-owner
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (promptNoteQuestionId !== null) {
+                      void handleSavePromptNote(promptNoteQuestionId);
+                    }
+                  }}
+                >
+                  <input
+                    className="text-input"
+                    type="text"
+                    value={promptNoteDraft}
+                    onChange={(event) => setPromptNoteDraft(event.currentTarget.value)}
+                    placeholder={`I said… note for ${promptNoteQuestionId}`}
+                    aria-label="Database you used"
+                    disabled={promptNoteSaving}
+                    maxLength={1000}
+                    onKeyDown={(event) => {
+                      if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                        }
+                        return;
+                      }
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setActivePrompt(null);
+                      }
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    className="secondary-button"
+                    disabled={promptNoteSaving || promptNoteDraft.trim().length === 0}
+                  >
+                    {promptNoteSaving ? "Saving..." : "Save note"}
+                  </button>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setActivePrompt(null)}
+                  >
+                    Cancel
+                  </button>
+                </form>
+              ) : (
+                <div className="conflict-actions">
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => {
+                      setActivePrompt(null);
+                      window.setTimeout(() => composerRef.current?.focus(), 0);
+                    }}
+                  >
+                    Edit message
+                  </button>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setActivePrompt(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )
+            ) : null}
+            {nonConflictPrompt.kind === "scope_choice" ? (
+              <div className="conflict-actions">
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    void handleStartScopeWidening();
+                  }}
+                >
+                  Switch to Interview context…
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    setActivePrompt(null);
+                    void submitQuestion(draft.trim(), true);
+                  }}
+                >
+                  Stay in Problem only
+                </button>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setActivePrompt(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {codingType ? (
+          <div className="composer-toolbar">
+            {snapshot.topics.length > 0 ? (
+              <label className="composer-select-label">
+                Reply to
+                <select
+                  ref={replySelectRef}
+                  className="text-input select-input composer-select"
+                  value={replyTarget}
+                  onChange={(event) => {
+                    setReplyTarget(event.currentTarget.value);
+                    setActivePrompt(null);
+                    setComposerError(null);
+                  }}
+                >
+                  <option value="auto">
+                    Auto ({snapshot.activeTopicId ?? "active problem"})
+                  </option>
+                  <option value="new">New problem</option>
+                  {snapshot.topics.map((topic) => (
+                    <option key={topic.id} value={topic.id}>
+                      {topic.id}: {topic.preview}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            <label className="composer-select-label">
+              Language
+              <select
+                className="text-input select-input composer-select"
+                value={selectedLanguageValue}
+                onChange={(event) => {
+                  void handleLanguageSelect(event.currentTarget.value);
+                }}
+              >
+                <option value="auto">Auto</option>
+                {STANDARD_LANGUAGES.map((language) => (
+                  <option key={language} value={language}>
+                    {language}
+                  </option>
+                ))}
+                <option value="custom">Custom…</option>
+              </select>
+            </label>
+            <label className="composer-select-label">
+              Response
+              <select
+                className="text-input select-input composer-select"
+                value={snapshot.responseOverride}
+                onChange={(event) => {
+                  void handleResponseModeChange(event.currentTarget.value as ResponseMode);
+                }}
+              >
+                {RESPONSE_MODE_OPTIONS.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {RESPONSE_MODE_LABELS[mode]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {showCustomLanguage ? (
+              <div className="composer-custom-language" data-escape-owner>
+                <input
+                  ref={customLanguageInputRef}
+                  className="text-input composer-custom-input"
+                  type="text"
+                  value={customLanguageDraft}
+                  onChange={(event) => setCustomLanguageDraft(event.currentTarget.value)}
+                  placeholder="Type a language"
+                  aria-label="Custom language"
+                  maxLength={40}
+                  onKeyDown={(event) => {
+                    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                      }
+                      return;
+                    }
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setCustomLanguageMode(false);
+                      setCustomLanguageDraft(snapshotRef.current.codeLanguagePreference ?? "");
+                      composerRef.current?.focus();
+                    } else if (event.key === "Enter") {
+                      event.preventDefault();
+                      void handleSaveCustomLanguage();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => {
+                    void handleSaveCustomLanguage();
+                  }}
+                >
+                  Set
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {snapshot.responseOverride !== "auto" || linkedCode ? (
+          <div className="draft-chips">
+            {snapshot.responseOverride !== "auto" ? (
+              <span className="draft-chip">
+                Format override: {RESPONSE_MODE_LABELS[snapshot.responseOverride]} · this
+                submission only
+              </span>
+            ) : null}
+            {linkedCode ? (
+              <span className="draft-chip">
+                Using code from {linkedCode.attemptId} block {linkedCode.blockIndex + 1}
+                {linkedCode.language ? ` (${linkedCode.language})` : ""}
+                <button
+                  type="button"
+                  className="chip-remove"
+                  aria-label="Remove linked code"
+                  onClick={() => setLinkedCode(null)}
+                >
+                  ×
+                </button>
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
+        <textarea
+          ref={composerRef}
+          className="text-input composer-input"
+          value={draft}
+          rows={2}
+          placeholder="Type a question…"
+          aria-label="Question"
+          autoComplete="off"
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          onChange={(event) => setDraft(event.currentTarget.value)}
+          onPaste={(event) => {
+            event.preventDefault();
+            const text = event.clipboardData.getData("text/plain");
+            if (!text) {
+              return;
+            }
+            const target = event.currentTarget;
+            const start = target.selectionStart;
+            const end = target.selectionEnd;
+            const next = draft.slice(0, start) + text + draft.slice(end);
+            setDraft(next);
+            const nextCursor = start + text.length;
+            window.requestAnimationFrame(() => {
+              target.selectionStart = nextCursor;
+              target.selectionEnd = nextCursor;
+            });
+          }}
+          onDragOver={(event) => event.preventDefault()}
+          onDrop={(event) => event.preventDefault()}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) {
+              return;
+            }
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              if (snapshotRef.current.activeAttemptId) {
+                setComposerError(
+                  "Abort the current answer before sending another question.",
+                );
+                return;
+              }
+              void submitQuestion();
+            }
+          }}
+        />
+        <div className="composer-footer">
+          <span className="composer-hint">
+            Enter sends · Shift+Enter newline · Esc abort when no editor or dialog owns Esc
+          </span>
+          <div className="composer-actions">
+            {snapshot.activeAttemptId ? (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={aborting}
+                onClick={handleAbort}
+              >
+                {aborting ? "Stopping…" : "Abort"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="primary-button"
+                disabled={sending || draft.trim().length === 0}
+                onClick={() => {
+                  void submitQuestion();
+                }}
+              >
+                {sending ? "Sending..." : "Send"}
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {modelDialogOpen ? (
+        <SessionModelDialog
+          sessionId={snapshot.sessionId}
+          provider={snapshot.provider}
+          setupGeneration={snapshot.setupGeneration}
+          credentialRevision={snapshot.credentialRevision}
+          currentModelId={snapshot.model.id}
+          baseRevision={snapshot.revision}
+          onClose={() => setModelDialogOpen(false)}
+          onSelected={(next) => {
+            applySnapshot(next);
+            setModelDialogOpen(false);
+            setComposerError(null);
+            setComposerNotice(`Future answer requests use ${next.model.name}.`);
+          }}
+        />
+      ) : null}
+
+      {paused ? (
+        <div
+          className="session-paused-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="session-paused-title"
+        >
+          <div className="session-paused-card">
+            <h2 id="session-paused-title">Session paused</h2>
+            <p className="setup-note">
+              The window was hidden or the computer was locked or asleep. Active answers were
+              canceled; text, drafts and interrupted answers stay only in RAM. Resume explicitly
+              to continue. No missed speech is replayed and no answer restarts automatically.
+            </p>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => {
+                pausedRef.current = false;
+                setPaused(false);
+                window.setTimeout(() => composerRef.current?.focus(), 0);
+              }}
+            >
+              Resume session
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {reviewDialogOpen && reviewDocs ? (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !reviewBusy) {
+              setReviewDialogOpen(false);
+            }
+          }}
+        >
+          <div
+            className="session-dialog review-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="scope-review-title"
+            data-escape-owner
+          >
+            <div className="session-dialog-header">
+              <div>
+                <h2 id="scope-review-title">Review before widening disclosure</h2>
+                <p className="setup-note">
+                  Switching to Interview context widens disclosure: future answer requests
+                  include both reviewed texts below. Data already received by a provider is
+                  not retracted. Review both texts before continuing.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="text-button"
+                disabled={reviewBusy}
+                onClick={() => setReviewDialogOpen(false)}
+              >
+                Cancel
+              </button>
+            </div>
+            <div className="review-doc">
+              <label className="review-check">
+                <input
+                  type="checkbox"
+                  checked={reviewResumeChecked}
+                  onChange={(event) => setReviewResumeChecked(event.currentTarget.checked)}
+                />
+                I reviewed the résumé text again
+              </label>
+              <pre className="review-doc-text">{reviewDocs.resumeText}</pre>
+            </div>
+            <div className="review-doc">
+              <label className="review-check">
+                <input
+                  type="checkbox"
+                  checked={reviewJdChecked}
+                  onChange={(event) => setReviewJdChecked(event.currentTarget.checked)}
+                />
+                I reviewed the job description text again
+              </label>
+              <pre className="review-doc-text">{reviewDocs.jobDescriptionText}</pre>
+            </div>
+            {reviewError ? (
+              <p className="form-error" role="alert">
+                {reviewError}
+              </p>
+            ) : null}
+            <div className="step-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={reviewBusy}
+                onClick={() => setReviewDialogOpen(false)}
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={reviewBusy || !reviewResumeChecked || !reviewJdChecked}
+                onClick={() => {
+                  void handleWidenScope();
+                }}
+              >
+                {reviewBusy ? "Saving..." : "Switch scope"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

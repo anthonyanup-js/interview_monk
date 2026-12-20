@@ -1,10 +1,13 @@
 mod alpha;
+mod answer;
 mod capture;
 mod catalog;
 mod commands;
+mod context;
 mod documents;
 mod interview;
 mod profile;
+mod session;
 mod setup;
 mod shortcuts;
 mod state;
@@ -160,10 +163,36 @@ pub fn run() {
             commands::set_interview_settings,
             commands::review_documents,
             commands::select_project,
+            commands::start_session,
+            commands::end_session,
+            commands::get_session_snapshot,
+            commands::get_session_review_documents,
+            commands::send_question,
+            commands::abort_answer,
+            commands::retry_answer,
+            commands::begin_note_edit,
+            commands::save_i_said,
+            commands::remove_i_said,
+            commands::confirm_used_answer,
+            commands::select_session_project,
+            commands::set_project_technology_choice,
+            commands::add_project_correction,
+            commands::undo_project_correction,
+            commands::acknowledge_grounding_conflict,
+            commands::set_response_override,
+            commands::set_session_language,
+            commands::set_prefer_low_latency,
+            commands::set_gemini_thinking,
+            commands::set_session_model,
+            commands::widen_session_scope,
             commands::quit_app
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { .. } = event {
+                {
+                    let state = window.app_handle().state::<AppState>();
+                    session::cleanup_all(state.inner());
+                }
                 window.app_handle().exit(0);
             }
         })

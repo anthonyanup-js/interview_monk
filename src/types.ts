@@ -211,3 +211,247 @@ export interface CatalogResponse {
   models: ModelInfo[];
   error: CatalogErrorInfo | null;
 }
+
+export type ResponseMode =
+  | "auto"
+  | "hint"
+  | "approach"
+  | "both_solutions"
+  | "code_only";
+
+export type GeminiThinkingSetting = "provider_default" | "low";
+
+export type AttemptStatus =
+  | "starting"
+  | "streaming"
+  | "completed"
+  | "stopped"
+  | "failed"
+  | "incomplete";
+
+export type AttemptOrigin = "provider" | "local_notice";
+export type NoteSource = "typed" | "confirmed_suggestion";
+export type LocalNoticeKind = "spoken_unknown";
+
+export type AnswerErrorCode =
+  | "missing_key"
+  | "vault_error"
+  | "bad_credentials"
+  | "missing_access"
+  | "payment_required"
+  | "rate_limited"
+  | "model_unavailable"
+  | "timeout"
+  | "network"
+  | "provider_unavailable"
+  | "request_rejected"
+  | "invalid_response"
+  | "blocked"
+  | "output_limit"
+  | "empty_response"
+  | "interrupted"
+  | "memory_limit"
+  | "stopped"
+  | "internal";
+
+export interface ContextSource {
+  id: string;
+  kind: string;
+  label: string;
+  exactText: string;
+}
+
+export interface AttemptTiming {
+  requestStartedAtSessionMs: number | null;
+  firstVisibleTextMs: number | null;
+  firstCodeLineMs: number | null;
+  totalMs: number | null;
+}
+
+export interface ISaidNote {
+  recordId: string;
+  questionId: string;
+  text: string;
+  source: NoteSource;
+  linkedAttemptId: string | null;
+  identicalToSuggestion: boolean;
+  revision: number;
+}
+
+export interface LinkedCodeSnippet {
+  sourceQuestionId: string;
+  sourceAttemptId: string;
+  blockIndex: number;
+  language: string | null;
+  code: string;
+}
+
+export interface AnswerAttempt {
+  id: string;
+  sequence: number;
+  status: AttemptStatus;
+  text: string;
+  deltaSeq: number;
+  errorCode: AnswerErrorCode | null;
+  message: string | null;
+  retryAfterSecs: number | null;
+  retryAvailableAtMs: number | null;
+  contextChanged: boolean;
+  origin: AttemptOrigin;
+  responseMode: ResponseMode;
+  languagePreference: string | null;
+  provider: AnswerProvider | null;
+  modelId: string | null;
+  modelName: string | null;
+  preferLowLatency: boolean;
+  geminiThinking: GeminiThinkingSetting;
+  sources: ContextSource[];
+  timing: AttemptTiming;
+}
+
+export interface QuestionRecord {
+  id: string;
+  recordId: string;
+  sequence: number;
+  topicId: string;
+  replyToIds: string[];
+  text: string;
+  languagePreference: string | null;
+  responseMode: ResponseMode;
+  linkedSnippet: LinkedCodeSnippet | null;
+  note: ISaidNote | null;
+  attempts: AnswerAttempt[];
+  localNotice: LocalNoticeKind | null;
+}
+
+export interface ProjectCorrection {
+  id: string;
+  projectId: string;
+  projectName: string;
+  text: string;
+  originalPassage: string;
+}
+
+export interface TopicSummary {
+  id: string;
+  questionId: string;
+  version: number;
+  preview: string;
+  selectedLanguage: string | null;
+}
+
+export interface GroundingConflict {
+  projectId: string;
+  projectName: string;
+  resumeLabel: string;
+  resumePassage: string;
+  documentedTechnologies: string[];
+  documentedTechnology: string;
+  noteQuestionId: string;
+  noteLabel: string;
+  noteText: string;
+  acknowledged: boolean;
+  fingerprint: string;
+  clarificationDraft: string;
+}
+
+export type GroundingPromptKind =
+  | "reply_to"
+  | "project_choice"
+  | "technology_choice"
+  | "ask_database"
+  | "conflict"
+  | "scope_choice";
+
+export interface GroundingPrompt {
+  kind: GroundingPromptKind;
+  message: string;
+  projectChoices: ProjectSummary[];
+  technologyChoices: string[];
+  projectId: string | null;
+  noteQuestionId: string | null;
+  conflict: GroundingConflict | null;
+  topics: TopicSummary[];
+}
+
+export type SendStatus =
+  | "accepted"
+  | "needs_reply_to"
+  | "needs_project_choice"
+  | "needs_technology_choice"
+  | "needs_database_clarification"
+  | "needs_conflict_resolution"
+  | "needs_scope_choice"
+  | "memory_limit";
+
+export interface SendQuestionOutcome {
+  status: SendStatus;
+  message: string | null;
+  prompt: GroundingPrompt | null;
+}
+
+export interface MemoryUsage {
+  usedBytes: number;
+  warnBytes: number;
+  limitBytes: number;
+  warning: boolean;
+  exceeded: boolean;
+}
+
+export interface SessionSnapshot {
+  sessionId: number;
+  revision: number;
+  setupGeneration: number;
+  credentialRevision: number;
+  profileDisplayName: string;
+  provider: AnswerProvider;
+  model: ModelInfo;
+  interviewType: InterviewType;
+  contextScope: ContextScope;
+  spokenLanguage: string;
+  codeLanguagePreference: string | null;
+  responseOverride: ResponseMode;
+  preferLowLatency: boolean;
+  geminiThinking: GeminiThinkingSetting;
+  geminiThinkingSupported: boolean;
+  activeAttemptId: string | null;
+  questions: QuestionRecord[];
+  topics: TopicSummary[];
+  activeTopicId: string | null;
+  projects: ProjectSummary[];
+  selectedProjectId: string | null;
+  selectedProjectTechnology: string | null;
+  corrections: ProjectCorrection[];
+  groundingConflict: GroundingConflict | null;
+  memory: MemoryUsage;
+  automationHeld: boolean;
+}
+
+export interface SessionReviewDocuments {
+  resumeText: string;
+  jobDescriptionText: string;
+}
+
+export interface ReplyTargetInput {
+  newTopic: boolean;
+  topicId: string | null;
+}
+
+export interface LinkedCodeRef {
+  questionId: string;
+  attemptId: string;
+  blockIndex: number;
+}
+
+export type AnswerChannelEvent =
+  | { type: "accepted"; snapshot: SessionSnapshot }
+  | {
+      type: "delta";
+      sessionId: number;
+      questionId: string;
+      attemptId: string;
+      operationId: number;
+      seq: number;
+      delta: string;
+    }
+  | { type: "done"; sessionId: number; snapshot: SessionSnapshot };

@@ -1,4 +1,5 @@
 use serde::{Serialize, Serializer};
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 use zeroize::Zeroizing;
 
@@ -6,6 +7,10 @@ use crate::alpha::apply_alpha_action;
 use crate::catalog::{self, AnswerProvider, CatalogResponse};
 use crate::documents::{self, DocumentExtraction, DocumentExtractionError};
 use crate::interview::{self, ContextScope, InterviewType};
+use crate::session::{
+    self, AnswerChannelEvent, GeminiThinkingSetting, LinkedCodeRef, ReplyTargetInput,
+    ResponseMode, SendQuestionOutcome, SessionReviewDocuments, SessionSnapshot,
+};
 use crate::setup::{self, SetupSnapshot, UsernameCheckResponse, UsernameCheckStatus};
 use crate::shortcuts::{self, ShortcutAction, ShortcutInfo};
 use crate::state::{AppState, CaptureProtection};
@@ -21,6 +26,14 @@ impl Serialize for RevealedSecret {
     {
         serializer.serialize_str(self.0.as_str())
     }
+}
+
+fn reject_setup_change_during_session(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if session::has_active_session(state.inner()) {
+        return Err("End the active session before changing setup.".to_string());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Serialize)]
@@ -122,6 +135,12 @@ pub async fn activate_profile(
     username: String,
     create_new: bool,
 ) -> Result<SetupSnapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        if session::has_active_session(state.inner()) {
+            return Err("End the active session before changing profiles.".to_string());
+        }
+    }
     let app_id = app.state::<AppState>().app_id.clone();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
         setup::prepare_profile(&app_id, &username, create_new)
@@ -134,6 +153,7 @@ pub async fn activate_profile(
 
 #[tauri::command]
 pub fn set_manual_chat(app: AppHandle, manual_chat: bool) -> Result<SetupSnapshot, String> {
+    reject_setup_change_during_session(&app)?;
     let state = app.state::<AppState>();
     setup::set_manual_chat(state.inner(), manual_chat)
 }
@@ -144,6 +164,7 @@ pub async fn save_credential(
     service: CredentialService,
     secret: String,
 ) -> Result<SetupSnapshot, String> {
+    reject_setup_change_during_session(&app)?;
     let secret = Zeroizing::new(secret);
     let (app_id, active) = {
         let state = app.state::<AppState>();
@@ -197,6 +218,7 @@ pub async fn remove_credential(
     app: AppHandle,
     service: CredentialService,
 ) -> Result<SetupSnapshot, String> {
+    reject_setup_change_during_session(&app)?;
     let (app_id, active) = {
         let state = app.state::<AppState>();
         let active = setup::active_profile(state.inner())
@@ -263,6 +285,7 @@ pub fn select_provider(
     app: AppHandle,
     provider: AnswerProvider,
 ) -> Result<SetupSnapshot, String> {
+    reject_setup_change_during_session(&app)?;
     let state = app.state::<AppState>();
     setup::select_provider(state.inner(), provider)
 }
@@ -293,6 +316,7 @@ pub fn select_model(
     provider: AnswerProvider,
     model_id: String,
 ) -> Result<SetupSnapshot, String> {
+    reject_setup_change_during_session(&app)?;
     let state = app.state::<AppState>();
     setup::select_model(state.inner(), provider, &model_id)
 }
@@ -328,6 +352,7 @@ pub fn set_interview_settings(
     interview_type: InterviewType,
     context_scope: ContextScope,
 ) -> Result<SetupSnapshot, String> {
+    reject_setup_change_during_session(&app)?;
     let state = app.state::<AppState>();
     setup::set_interview_settings(state.inner(), interview_type, context_scope)
 }
@@ -338,6 +363,7 @@ pub async fn review_documents(
     resume_text: String,
     job_description_text: String,
 ) -> Result<SetupSnapshot, String> {
+    reject_setup_change_during_session(&app)?;
     let active = {
         let state = app.state::<AppState>();
         setup::active_profile(state.inner())
@@ -362,11 +388,296 @@ pub fn select_project(
     app: AppHandle,
     project_id: Option<String>,
 ) -> Result<SetupSnapshot, String> {
+    reject_setup_change_during_session(&app)?;
     let state = app.state::<AppState>();
     setup::select_project(state.inner(), project_id)
 }
 
 #[tauri::command]
+pub fn start_session(app: AppHandle) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::start_session(state.inner())
+}
+
+#[tauri::command]
+pub fn end_session(app: AppHandle, session_id: u64) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    session::end_session(state.inner(), Some(session_id))
+}
+
+#[tauri::command]
+pub fn get_session_snapshot(app: AppHandle) -> Option<SessionSnapshot> {
+    let state = app.state::<AppState>();
+    session::get_session_snapshot(state.inner())
+}
+
+#[tauri::command]
+pub fn get_session_review_documents(
+    app: AppHandle,
+    session_id: u64,
+) -> Result<SessionReviewDocuments, String> {
+    let state = app.state::<AppState>();
+    session::get_review_documents(state.inner(), session_id)
+}
+
+#[tauri::command]
+pub fn send_question(
+    app: AppHandle,
+    session_id: u64,
+    text: String,
+    reply_target: Option<ReplyTargetInput>,
+    linked_code: Option<LinkedCodeRef>,
+    base_revision: u64,
+    allow_personal_in_problem_only: bool,
+    channel: Channel<AnswerChannelEvent>,
+) -> Result<SendQuestionOutcome, String> {
+    let state = app.state::<AppState>();
+    session::send_question(
+        &app,
+        state.inner(),
+        session_id,
+        text,
+        reply_target,
+        linked_code,
+        base_revision,
+        allow_personal_in_problem_only,
+        channel,
+    )
+}
+
+#[tauri::command]
+pub fn abort_answer(
+    app: AppHandle,
+    session_id: u64,
+    attempt_id: String,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    session::abort_answer(state.inner(), session_id, attempt_id)
+}
+
+#[tauri::command]
+pub fn retry_answer(
+    app: AppHandle,
+    session_id: u64,
+    question_id: String,
+    base_revision: u64,
+    channel: Channel<AnswerChannelEvent>,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    session::retry_answer(
+        &app,
+        state.inner(),
+        session_id,
+        question_id,
+        base_revision,
+        channel,
+    )
+}
+
+#[tauri::command]
+pub fn begin_note_edit(app: AppHandle, session_id: u64) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    session::begin_note_edit(state.inner(), session_id)
+}
+
+#[tauri::command]
+pub fn save_i_said(
+    app: AppHandle,
+    session_id: u64,
+    question_id: String,
+    text: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::save_i_said(state.inner(), session_id, question_id, text, base_revision)
+}
+
+#[tauri::command]
+pub fn remove_i_said(
+    app: AppHandle,
+    session_id: u64,
+    question_id: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::remove_i_said(state.inner(), session_id, question_id, base_revision)
+}
+
+#[tauri::command]
+pub fn confirm_used_answer(
+    app: AppHandle,
+    session_id: u64,
+    question_id: String,
+    attempt_id: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::confirm_used_answer(
+        state.inner(),
+        session_id,
+        question_id,
+        attempt_id,
+        base_revision,
+    )
+}
+
+#[tauri::command]
+pub fn select_session_project(
+    app: AppHandle,
+    session_id: u64,
+    project_id: Option<String>,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::select_session_project(state.inner(), session_id, project_id, base_revision)
+}
+
+#[tauri::command]
+pub fn set_project_technology_choice(
+    app: AppHandle,
+    session_id: u64,
+    project_id: String,
+    technology: Option<String>,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::set_project_technology_choice(
+        state.inner(),
+        session_id,
+        project_id,
+        technology,
+        base_revision,
+    )
+}
+
+#[tauri::command]
+pub fn add_project_correction(
+    app: AppHandle,
+    session_id: u64,
+    project_id: String,
+    text: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::add_project_correction(
+        state.inner(),
+        session_id,
+        project_id,
+        text,
+        base_revision,
+    )
+}
+
+#[tauri::command]
+pub fn undo_project_correction(
+    app: AppHandle,
+    session_id: u64,
+    correction_id: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::undo_project_correction(
+        state.inner(),
+        session_id,
+        correction_id,
+        base_revision,
+    )
+}
+
+#[tauri::command]
+pub fn acknowledge_grounding_conflict(
+    app: AppHandle,
+    session_id: u64,
+    base_revision: u64,
+    fingerprint: Option<String>,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::acknowledge_grounding_conflict(
+        state.inner(),
+        session_id,
+        base_revision,
+        fingerprint,
+    )
+}
+
+#[tauri::command]
+pub fn set_response_override(
+    app: AppHandle,
+    session_id: u64,
+    mode: ResponseMode,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::set_response_override(state.inner(), session_id, mode, base_revision)
+}
+
+#[tauri::command]
+pub fn set_session_language(
+    app: AppHandle,
+    session_id: u64,
+    language: Option<String>,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::set_session_language(state.inner(), session_id, language, base_revision)
+}
+
+#[tauri::command]
+pub fn set_prefer_low_latency(
+    app: AppHandle,
+    session_id: u64,
+    enabled: bool,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::set_prefer_low_latency(state.inner(), session_id, enabled, base_revision)
+}
+
+#[tauri::command]
+pub fn set_gemini_thinking(
+    app: AppHandle,
+    session_id: u64,
+    setting: GeminiThinkingSetting,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::set_gemini_thinking(state.inner(), session_id, setting, base_revision)
+}
+
+#[tauri::command]
+pub fn set_session_model(
+    app: AppHandle,
+    session_id: u64,
+    model_id: String,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::set_session_model(state.inner(), session_id, model_id, base_revision)
+}
+
+#[tauri::command]
+pub fn widen_session_scope(
+    app: AppHandle,
+    session_id: u64,
+    resume_reviewed: bool,
+    job_description_reviewed: bool,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::widen_session_scope(
+        state.inner(),
+        session_id,
+        resume_reviewed,
+        job_description_reviewed,
+        base_revision,
+    )
+}
+
+#[tauri::command]
 pub fn quit_app(app: AppHandle) {
+    {
+        let state = app.state::<AppState>();
+        session::cleanup_all(state.inner());
+    }
     app.exit(0);
 }
