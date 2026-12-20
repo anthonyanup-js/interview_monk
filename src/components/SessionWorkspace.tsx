@@ -17,7 +17,10 @@ import type {
   AnswerProvider,
   AttemptStatus,
   AudioSourceCatalog,
+  AutomationSnapshot,
   ContextScope,
+  DetectorMode,
+  DetectorSettings,
   GeminiThinkingSetting,
   GlossarySuggestion,
   GroundingConflict,
@@ -217,6 +220,32 @@ function speechDraftOriginLabel(origin: SpeechDraft["origin"]): string {
   }
 }
 
+function automationStatusLabel(automation: AutomationSnapshot): string {
+  switch (automation.status) {
+    case "auto_send_local":
+      return "Auto-send · Local";
+    case "auto_send_hybrid":
+      return "Auto-send · Hybrid";
+    case "auto_send_google":
+      return "Auto-send · Google";
+    case "paused_for_review":
+      return "Paused for review";
+    default:
+      return "Listening only";
+  }
+}
+
+function detectorModeLabel(mode: DetectorMode): string {
+  switch (mode) {
+    case "hybrid":
+      return "Hybrid";
+    case "google_decisions":
+      return "Google Decisions";
+    default:
+      return "Local only";
+  }
+}
+
 function draftTextSegments(
   text: string,
   suggestions: GlossarySuggestion[],
@@ -328,7 +357,22 @@ export function SessionWorkspace({
     null,
   );
   const pendingSpeechDraftRef = useRef<{ id: string; text: string } | null>(null);
+  const submissionRef = useRef<{ key: string; id: string } | null>(null);
+  const submissionCounterRef = useRef(0);
   const showEarlierPreserveRef = useRef<{ height: number; top: number } | null>(null);
+  const [selectedReferences, setSelectedReferences] = useState<Record<string, string[]>>({});
+  const [detectorModeDraft, setDetectorModeDraft] = useState<DetectorMode>(
+    initialSnapshot.listening.automation.mode,
+  );
+  const [detectorModelDraft, setDetectorModelDraft] = useState(
+    initialSnapshot.listening.automation.detectorModel,
+  );
+  const [detectorShortPauseDraft, setDetectorShortPauseDraft] = useState(
+    initialSnapshot.listening.automation.shortPause,
+  );
+  const [detectorOptInDraft, setDetectorOptInDraft] = useState(
+    initialSnapshot.listening.automation.googleOptIn,
+  );
 
   const channelRef = useRef<Channel<AnswerChannelEvent> | null>(null);
   const pendingDeltaRef = useRef<PendingDelta | null>(null);
@@ -633,6 +677,42 @@ export function SessionWorkspace({
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    void listen<AnswerChannelEvent>("answer-channel", (event) => {
+      if (disposed) {
+        return;
+      }
+      handleChannelEvent(event.payload);
+    })
+      .then((cleanup) => {
+        if (disposed) {
+          cleanup();
+        } else {
+          unlisten = cleanup;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [handleChannelEvent]);
+
+  useEffect(() => {
+    const automation = snapshot.listening.automation;
+    setDetectorModeDraft(automation.mode);
+    setDetectorModelDraft(automation.detectorModel);
+    setDetectorShortPauseDraft(automation.shortPause);
+    setDetectorOptInDraft(automation.googleOptIn);
+  }, [
+    snapshot.listening.automation.mode,
+    snapshot.listening.automation.detectorModel,
+    snapshot.listening.automation.shortPause,
+    snapshot.listening.automation.googleOptIn,
+  ]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
     void listen<ListeningChangedPayload>("listening-changed", (event) => {
       if (disposed) {
         return;
@@ -827,9 +907,10 @@ export function SessionWorkspace({
     textOverride?: string,
     allowPersonalInProblemOnly = false,
     speechDraftId: string | null = null,
+    options?: { replyToQuestionIds?: string[]; replaceCurrent?: boolean },
   ) => {
     const current = snapshotRef.current;
-    if (current.activeAttemptId) {
+    if (current.activeAttemptId && !options?.replaceCurrent) {
       setComposerError("Abort the current answer before sending another question.");
       return;
     }
@@ -846,6 +927,17 @@ export function SessionWorkspace({
     if (trimmed.length === 0) {
       return;
     }
+    const submissionKey = speechDraftId
+      ? `speech:${speechDraftId}:${trimmed}`
+      : `typed:${trimmed}`;
+    if (!submissionRef.current || submissionRef.current.key !== submissionKey) {
+      submissionCounterRef.current += 1;
+      submissionRef.current = {
+        key: submissionKey,
+        id: `${Date.now()}-${submissionCounterRef.current}`,
+      };
+    }
+    const submissionId = submissionRef.current.id;
     const codingType =
       current.interviewType === "coding" || current.interviewType === "technical";
     let replyTargetInput: ReplyTargetInput | null = null;
@@ -880,11 +972,20 @@ export function SessionWorkspace({
         baseRevision: current.revision,
         allowPersonalInProblemOnly,
         speechDraftId,
+        submissionId,
+        replyToQuestionIds: options?.replyToQuestionIds ?? null,
+        replaceCurrent: options?.replaceCurrent ?? false,
         channel,
       });
-      if (outcome.status === "accepted") {
+      if (outcome.status === "accepted" || outcome.status === "drafted") {
         pendingSpeechDraftRef.current = null;
-        if (speechDraftId === null) {
+        submissionRef.current = null;
+        if (outcome.status === "drafted") {
+          setComposerNotice(
+            outcome.message ?? "The speech was kept as a review draft. Nothing was sent.",
+          );
+        }
+        if (speechDraftId === null && outcome.status === "accepted") {
           setDraft((current) =>
             current === raw || current.trim() === trimmed ? "" : current,
           );
@@ -897,8 +998,10 @@ export function SessionWorkspace({
             ? null
             : current,
         );
-        setReplyTarget("auto");
-        setActivePrompt(null);
+        if (outcome.status === "accepted") {
+          setReplyTarget("auto");
+          setActivePrompt(null);
+        }
       } else {
         pendingSpeechDraftRef.current =
           speechDraftId !== null ? { id: speechDraftId, text: trimmed } : null;
@@ -1164,7 +1267,208 @@ export function SessionWorkspace({
   };
 
   const handleSendDraft = (draft: SpeechDraft) => {
-    void submitQuestion(draft.text, false, draft.id);
+    const selectedIds = selectedReferences[draft.id] ?? [];
+    const usesExplicitReferences =
+      draft.referenceCandidates.length > 0 && selectedIds.length > 0;
+    void submitQuestion(
+      draft.text,
+      false,
+      draft.id,
+      usesExplicitReferences ? { replyToQuestionIds: selectedIds } : undefined,
+    );
+  };
+
+  const handleToggleReference = (draftId: string, questionId: string, checked: boolean) => {
+    setSelectedReferences((current) => {
+      const existing = current[draftId] ?? [];
+      const next = checked
+        ? [...existing, questionId]
+        : existing.filter((id) => id !== questionId);
+      return { ...current, [draftId]: next };
+    });
+  };
+
+  const handleSendNow = async () => {
+    if (sendingRef.current) {
+      return;
+    }
+    const current = snapshotRef.current;
+    if (current.activeAttemptId) {
+      setComposerError(
+        "Abort the current answer, or stop it and send a queued question, before using Send now.",
+      );
+      return;
+    }
+    sendingRef.current = true;
+    setSending(true);
+    setComposerError(null);
+    setComposerNotice(null);
+    const channel = new Channel<AnswerChannelEvent>();
+    channel.onmessage = handleChannelEvent;
+    channelRef.current = channel;
+    try {
+      const outcome = await invoke<SendQuestionOutcome>("send_now", {
+        sessionId: current.sessionId,
+        baseRevision: current.revision,
+        channel,
+      });
+      if (outcome.status === "drafted") {
+        setComposerNotice(
+          outcome.message ?? "The visible speech was kept as a review draft.",
+        );
+      } else if (outcome.status !== "accepted") {
+        setActivePrompt(outcome.prompt ?? null);
+        setComposerError(outcome.message ?? "The live speech could not be sent.");
+      }
+    } catch (error: unknown) {
+      setComposerError(errorText(error, "The live speech could not be sent now."));
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const handleSendQueued = async () => {
+    if (sendingRef.current) {
+      return;
+    }
+    const current = snapshotRef.current;
+    if (!current.listening.automation.queued) {
+      return;
+    }
+    sendingRef.current = true;
+    setSending(true);
+    setComposerError(null);
+    setComposerNotice(null);
+    setActivePrompt(null);
+    const channel = new Channel<AnswerChannelEvent>();
+    channel.onmessage = handleChannelEvent;
+    channelRef.current = channel;
+    try {
+      const outcome = await invoke<SendQuestionOutcome>("send_queued_automatic", {
+        sessionId: current.sessionId,
+        baseRevision: current.revision,
+        channel,
+      });
+      if (outcome.status === "drafted") {
+        setComposerNotice(
+          outcome.message ?? "The queued speech was kept as a review draft.",
+        );
+      } else if (outcome.status !== "accepted") {
+        setActivePrompt(outcome.prompt ?? null);
+        setComposerError(outcome.message ?? "The queued question could not be sent.");
+      }
+    } catch (error: unknown) {
+      setComposerError(errorText(error, "The queued question could not be sent."));
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const handleCancelQueued = async () => {
+    const current = snapshotRef.current;
+    setComposerError(null);
+    try {
+      const next = await invoke<SessionSnapshot>("clear_queued_automatic", {
+        sessionId: current.sessionId,
+        baseRevision: current.revision,
+      });
+      applySnapshot(next);
+      setComposerNotice("Queued automatic question cancelled.");
+    } catch (error: unknown) {
+      setComposerError(errorText(error, "The queued question could not be cancelled."));
+    }
+  };
+
+  const handleMergeDraft = async (draft: SpeechDraft) => {
+    if (sendingRef.current) {
+      return;
+    }
+    const current = snapshotRef.current;
+    sendingRef.current = true;
+    setSending(true);
+    setComposerError(null);
+    setComposerNotice(null);
+    setActivePrompt(null);
+    const channel = new Channel<AnswerChannelEvent>();
+    channel.onmessage = handleChannelEvent;
+    channelRef.current = channel;
+    try {
+      const outcome = await invoke<SendQuestionOutcome>("merge_and_regenerate", {
+        sessionId: current.sessionId,
+        draftId: draft.id,
+        baseRevision: current.revision,
+        channel,
+      });
+      if (outcome.status !== "accepted") {
+        setActivePrompt(outcome.prompt ?? null);
+        setComposerError(outcome.message ?? "The merged request was not sent.");
+      }
+    } catch (error: unknown) {
+      setComposerError(errorText(error, "The merged request could not be sent."));
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const handleAutoSendToggle = async () => {
+    if (listeningActionBusy) {
+      return;
+    }
+    const current = snapshotRef.current;
+    setListeningActionBusy(true);
+    setComposerError(null);
+    try {
+      const next = await invoke<SessionSnapshot>("set_session_auto_send", {
+        sessionId: current.sessionId,
+        enabled: !current.listening.automation.autoSend,
+        baseRevision: current.revision,
+      });
+      applySnapshot(next);
+    } catch (error: unknown) {
+      setComposerError(errorText(error, "Auto-send could not be changed."));
+    } finally {
+      setListeningActionBusy(false);
+    }
+  };
+
+  const handleApplyDetectorSettings = async (settings: DetectorSettings) => {
+    const current = snapshotRef.current;
+    setComposerError(null);
+    if (
+      settings.mode !== "local_only" &&
+      !settings.googleOptIn
+    ) {
+      setComposerError(
+        "Explicitly opt in to Google Decisions before selecting Hybrid or Google Decisions.",
+      );
+      return;
+    }
+    if (
+      settings.mode !== "local_only" &&
+      settings.googleOptIn &&
+      !current.listening.automation.googleKeyConfigured
+    ) {
+      setComposerError(
+        "Save a Gemini key in setup before using Google Decisions. End the session to edit keys.",
+      );
+      return;
+    }
+    try {
+      const next = await invoke<SessionSnapshot>("set_session_detector", {
+        sessionId: current.sessionId,
+        settings,
+        baseRevision: current.revision,
+      });
+      applySnapshot(next);
+      setComposerNotice(
+        "Detection settings updated. Existing automatic work was invalidated; fresh speech is required and held drafts were not released.",
+      );
+    } catch (error: unknown) {
+      setComposerError(errorText(error, "Detection settings could not be updated."));
+    }
   };
 
   useEffect(() => {
@@ -1579,7 +1883,23 @@ export function SessionWorkspace({
   const hiddenQuestionCount = snapshot.questions.length - visibleQuestions.length;
 
   const listening = snapshot.listening;
+  const automation = listening.automation;
   const listeningActive = currentListeningActive;
+  const autoSendToggleDisabled =
+    ending ||
+    listeningActionBusy ||
+    (!automation.autoSend && !automation.canEnableAutoSend);
+  const autoSendDisabledReason = automation.autoSend
+    ? null
+    : listening.manualMode
+      ? "Auto-send is unavailable in a manual chat session."
+      : !listening.deepgramConfigured
+        ? "Save a Deepgram key before using Auto-send."
+        : !listening.selectedSourceId
+          ? "Choose an active audio source before enabling Auto-send."
+          : !automation.canEnableAutoSend
+            ? "Start listening before enabling Auto-send."
+            : null;
   let startListeningDisabledReason: string | null = null;
   if (listening.manualMode) {
     startListeningDisabledReason =
@@ -1657,6 +1977,13 @@ export function SessionWorkspace({
               aria-hidden="true"
             />
             <span className="listening-state">{listeningStateLabel(listening.state)}</span>
+            <span
+              className={`automation-status-label${
+                automation.status === "paused_for_review" ? " is-paused" : ""
+              }`}
+            >
+              {automationStatusLabel(automation)}
+            </span>
             <span className="listening-source">
               {listening.source ? listening.source.name : "No audio source selected"}
             </span>
@@ -1674,6 +2001,23 @@ export function SessionWorkspace({
               />
             </span>
           </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={automation.autoSend}
+            aria-label="Auto-send"
+            className={`auto-send-switch${automation.autoSend ? " is-on" : ""}`}
+            disabled={autoSendToggleDisabled}
+            title={
+              autoSendDisabledReason ??
+              "With Auto-send on, only speech that starts after arming can be considered for automatic dispatch."
+            }
+            onClick={() => {
+              void handleAutoSendToggle();
+            }}
+          >
+            Auto-send {automation.autoSend ? "on" : "off"}
+          </button>
           {listeningActive ? (
             <button
               type="button"
@@ -1690,7 +2034,7 @@ export function SessionWorkspace({
               type="button"
               className="primary-button listening-button"
               disabled={ending || listeningActionBusy || startListeningDisabledReason !== null}
-              title={startListeningDisabledReason ?? "Start Deepgram transcription into manual review"}
+              title={startListeningDisabledReason ?? "Start Deepgram transcription"}
               onClick={() => {
                 void handleStartListening();
               }}
@@ -1737,7 +2081,10 @@ export function SessionWorkspace({
             <p className="setup-note">
               While listening is active, Deepgram receives audio from the selected source plus
               the chosen language settings. The reviewed résumé, job description, and local
-              glossary are never sent to Deepgram. Transcripts stay in manual review.
+              glossary are never sent to Deepgram. With Auto-send off, no classification runs
+              and every final transcript becomes a manual review draft. With Auto-send on, speech
+              that starts after arming can trigger one answer automatically after the pause
+              guard; held speech stays in review.
             </p>
             {sourceCatalogLoading ? (
               <p className="setup-note" role="status">
@@ -1861,6 +2208,114 @@ export function SessionWorkspace({
               }}
             >
               Refresh audio sources
+            </button>
+          </div>
+          <div className="session-setting-block detector-settings-block">
+            <span className="field-label">Speech detection and Auto-send</span>
+            <p className="setup-note">
+              Current mode: <strong>{detectorModeLabel(automation.mode)}</strong> · detector model{" "}
+              <strong>{automation.detectorModel}</strong> · thresholds{" "}
+              {automation.thresholds.intent.toFixed(2)} /{" "}
+              {automation.thresholds.complete.toFixed(2)} /{" "}
+              {automation.thresholds.reference.toFixed(2)} (intent / completion / reference).
+              Changing mode or settings invalidates existing automatic work, requires fresh
+              speech, and never releases held drafts.
+            </p>
+            <label className="field-label" htmlFor="session-detector-mode">
+              Detector mode
+              <select
+                id="session-detector-mode"
+                className="text-input select-input"
+                value={detectorModeDraft}
+                onChange={(event) => {
+                  const nextMode = event.currentTarget.value as DetectorMode;
+                  setDetectorModeDraft(nextMode);
+                  if (nextMode === "local_only") {
+                    setDetectorOptInDraft(false);
+                    setDetectorShortPauseDraft(false);
+                  } else if (nextMode === "google_decisions") {
+                    setDetectorShortPauseDraft(false);
+                  }
+                }}
+              >
+                <option value="local_only">Local only</option>
+                <option value="hybrid">Hybrid</option>
+                <option value="google_decisions">Google Decisions</option>
+              </select>
+            </label>
+            {detectorModeDraft !== "local_only" ? (
+              <>
+                <div className="data-flow-note">
+                  <strong>Google Decisions data flow:</strong> With Auto-send on and active
+                  listening, eligible chat text, saved I said… notes, completed suggestions,
+                  pending speech and the latest speech can be sent to Google Decisions. That can
+                  include earlier OpenRouter replies and personal details repeated in chat.
+                  Original résumé/JD documents, project indexes, keys, raw audio and images are
+                  not sent. Failures hold speech for review and never fall back to local approval.
+                </div>
+                <label className="review-check">
+                  <input
+                    type="checkbox"
+                    checked={detectorOptInDraft}
+                    onChange={(event) =>
+                      setDetectorOptInDraft(event.currentTarget.checked)
+                    }
+                  />
+                  I explicitly opt in to sending eligible chat text to Google Decisions
+                </label>
+              </>
+            ) : null}
+            <label className="field-label" htmlFor="session-detector-model">
+              Gemini Decision model (independent of answer model)
+              <input
+                id="session-detector-model"
+                className="text-input"
+                type="text"
+                list="session-detector-model-options"
+                value={detectorModelDraft}
+                maxLength={80}
+                onChange={(event) => setDetectorModelDraft(event.currentTarget.value)}
+              />
+              <datalist id="session-detector-model-options">
+                <option value="gemini-decision-1" />
+                <option value="gemini-decision-2" />
+              </datalist>
+            </label>
+            <label className="review-check">
+              <input
+                type="checkbox"
+                checked={detectorShortPauseDraft && detectorModeDraft !== "google_decisions"}
+                disabled={detectorModeDraft === "google_decisions"}
+                onChange={(event) =>
+                  setDetectorShortPauseDraft(event.currentTarget.checked)
+                }
+              />
+              Short pause for simple questions (40 ms fast-rule guard in Local only or Hybrid)
+            </label>
+            {!automation.googleKeyConfigured && detectorModeDraft !== "local_only" ? (
+              <p className="setup-warning" role="note">
+                No Gemini key is saved for Google Decisions. Google routes will hold speech for
+                review; Local only is available without a Gemini key.
+              </p>
+            ) : null}
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={sending || listeningActionBusy}
+              onClick={() => {
+                void handleApplyDetectorSettings({
+                  mode: detectorModeDraft,
+                  model: detectorModelDraft,
+                  googleOptIn:
+                    detectorModeDraft === "local_only" ? false : detectorOptInDraft,
+                  shortPause:
+                    detectorModeDraft === "google_decisions"
+                      ? false
+                      : detectorShortPauseDraft,
+                });
+              }}
+            >
+              Apply detection settings
             </button>
           </div>
           <div className="session-context-row">
@@ -2081,9 +2536,10 @@ export function SessionWorkspace({
           <div className="session-column">
             {snapshot.questions.length === 0 ? (
               <p className="session-empty">
-                The session is active with listening off. Type a question and press Enter, or
-                choose an audio source in Context &amp; settings and start listening for manual
-                review transcripts. The microphone is never used.
+                The session is active with listening and Auto-send off. Type a question and press
+                Enter, or choose an audio source in Context &amp; settings and start listening.
+                Transcripts stay in manual review until Auto-send is explicitly armed. The
+                microphone is never used.
               </p>
             ) : null}
             {hiddenQuestionCount > 0 ? (
@@ -2111,6 +2567,7 @@ export function SessionWorkspace({
                       {question.replyToIds.length > 0
                         ? ` · replies to ${question.replyToIds.join(", ")}`
                         : ""}
+                      {question.withdrawn ? " · Withdrawn" : ""}
                     </span>
                   </div>
                   <div className="question-text">{question.text}</div>
@@ -2414,12 +2871,53 @@ export function SessionWorkspace({
 
       <section className="speech-review-panel" aria-label="Speech transcript manual review">
         <div className="speech-review-head">
-          <span className="reading-label">Speech transcripts · manual review</span>
+          <span className="reading-label">
+            Speech transcripts · {automationStatusLabel(automation)}
+          </span>
           <span className="speech-review-note">
-            Transcripts stay here for review. Nothing is sent automatically; use Send, Edit,
-            Clear, or Combine with typed text.
+            {automation.autoSend
+              ? "Auto-send is armed. Only speech that starts after arming can be dispatched after the pause guard; blocked, incomplete, low-confidence or unavailable detection stays here for review. Use Send, Edit, Clear, or Combine with typed text."
+              : "Auto-send is off, so no classification runs. Final transcripts stay here as private review drafts unless you Send, Edit, Clear, or Combine them."}
           </span>
         </div>
+        {automation.lastHoldReason ? (
+          <p className="listening-hold-reason" role="status">
+            Hold reason: {automation.lastHoldReason}
+          </p>
+        ) : null}
+        {automation.queued ? (
+          <div className="automation-queued" role="status">
+            <div>
+              <span className="reading-label">Queued automatic question · {automation.queued.id}</span>
+              <p className="setup-note">{automation.queued.reason}</p>
+              <p className="speech-draft-text">{automation.queued.text}</p>
+            </div>
+            <div className="speech-draft-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={sending}
+                onClick={() => {
+                  void handleSendQueued();
+                }}
+              >
+                {snapshot.activeAttemptId
+                  ? "Stop current and send this"
+                  : "Send this queued question"}
+              </button>
+              <button
+                type="button"
+                className="text-button"
+                disabled={sending}
+                onClick={() => {
+                  void handleCancelQueued();
+                }}
+              >
+                Cancel queued
+              </button>
+            </div>
+          </div>
+        ) : null}
         {listening.gap ? (
           <p className="listening-gap-notice" role="status">
             Audio gap marked: some speech may be missing, and fragments are not joined across a
@@ -2463,12 +2961,25 @@ export function SessionWorkspace({
             ) : null}
           </div>
         ) : null}
+        {automation.pendingSpeech.length > 0 ? (
+          <div className="speech-pending-group" role="status">
+            <span className="reading-label">Pending speech · waiting for continuation</span>
+            {automation.pendingSpeech.map((fragment, index) => (
+              <p className="setup-note" key={`${index}-${fragment}`}>
+                {fragment}
+              </p>
+            ))}
+          </div>
+        ) : null}
         {listening.liveTurn ? (
           <div className="speech-live-turn" role="status">
             <div className="speech-live-head">
               <span className="reading-label">Live transcript</span>
               <span className="speech-draft-meta">
-                Turn {listening.liveTurn.turnIndex + 1} · interim · manual review
+                Turn {listening.liveTurn.turnIndex + 1} · interim ·{" "}
+                {automation.autoSend
+                  ? automationStatusLabel(automation)
+                  : "Listening only"}
               </span>
             </div>
             <p className="speech-live-text">
@@ -2476,6 +2987,34 @@ export function SessionWorkspace({
                 ? listening.liveTurn.transcript
                 : "Waiting for words…"}
             </p>
+            {listening.state === "listening" &&
+            listening.liveTurn.transcript.trim().length > 0 ? (
+              <div className="speech-draft-actions">
+                <button
+                  type="button"
+                  className="secondary-button session-small-button"
+                  disabled={
+                    sending ||
+                    automation.forceEndPending ||
+                    Boolean(snapshot.activeAttemptId)
+                  }
+                  title={
+                    snapshot.activeAttemptId
+                      ? "Abort the current answer before using Send now."
+                      : "Reserve this turn for manual use, force the turn end once, and send its visible transcript."
+                  }
+                  onClick={() => {
+                    void handleSendNow();
+                  }}
+                >
+                  {automation.forceEndPending ? "Finishing turn…" : "Send now"}
+                </button>
+                <span className="said-hint">
+                  Send now bypasses detection, reserves this turn for manual use, and never
+                  inherits an eager automatic approval.
+                </span>
+              </div>
+            ) : null}
           </div>
         ) : null}
         {listening.drafts.length === 0 &&
@@ -2567,11 +3106,78 @@ export function SessionWorkspace({
                       ),
                     )}
                   </p>
-                  {draft.held ? (
-                    <p className="setup-note">
-                      This speech was held for review so it can never become eligible
-                      automatically.
-                    </p>
+                  {draft.held || draft.heldReason ? (
+                    <div className="speech-draft-hold">
+                      <p className="setup-note">
+                        {draft.heldReason ??
+                          "This speech was held for review so it can never become eligible automatically."}
+                      </p>
+                      {draft.holdKind === "detection_unavailable" ||
+                      draft.holdKind === "prerequisite" ? (
+                        <div className="speech-draft-actions">
+                          <button
+                            type="button"
+                            className="secondary-button session-small-button"
+                            disabled={sending || listeningActionBusy}
+                            onClick={() => {
+                              setDetectorModeDraft("local_only");
+                              setDetectorOptInDraft(false);
+                              setDetectorShortPauseDraft(false);
+                              void handleApplyDetectorSettings({
+                                mode: "local_only",
+                                model: automation.detectorModel,
+                                googleOptIn: false,
+                                shortPause: false,
+                              });
+                            }}
+                          >
+                            Switch to Local only
+                          </button>
+                          <span className="said-hint">
+                            Google Decisions was unavailable. Send or edit this draft manually, or
+                            switch to Local only for fresh speech. The held draft is not released
+                            automatically.
+                          </span>
+                        </div>
+                      ) : null}
+                      {draft.mergeTargetQuestionId && draft.mergePreview ? (
+                        <details className="source-ref">
+                          <summary>Changed text for merge and regenerate</summary>
+                          <pre className="source-passage">{draft.mergePreview}</pre>
+                        </details>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {draft.referenceCandidates.length > 0 ? (
+                    <div className="speech-reference-picker" role="group" aria-label={`Choose earlier questions for ${draft.id}`}>
+                      <span className="said-label">Choose one or several earlier questions</span>
+                      <div className="speech-reference-list">
+                        {draft.referenceCandidates.map((candidate) => {
+                          const selected = (selectedReferences[draft.id] ?? []).includes(
+                            candidate.id,
+                          );
+                          return (
+                            <label className="review-check" key={candidate.id}>
+                              <input
+                                type="checkbox"
+                                checked={selected}
+                                disabled={busy || draftBusyId !== null || sending}
+                                onChange={(event) =>
+                                  handleToggleReference(
+                                    draft.id,
+                                    candidate.id,
+                                    event.currentTarget.checked,
+                                  )
+                                }
+                              />
+                              <span>
+                                <strong>{candidate.id}</strong> · {candidate.preview}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
                   ) : null}
                   {draft.suggestions.length > 0 ? (
                     <div className="glossary-suggestions" aria-label="Wording suggestions">
@@ -2616,6 +3222,33 @@ export function SessionWorkspace({
                     >
                       {draft.origin === "stopped" ? "Send this" : "Send"}
                     </button>
+                    {snapshot.activeAttemptId ? (
+                      <button
+                        type="button"
+                        className="secondary-button session-small-button"
+                        disabled={sending || draftBusyId !== null}
+                        title="Retire the current stream, keep its partial text outside context, and send this draft now."
+                        onClick={() => {
+                          void submitQuestion(draft.text, false, draft.id, {
+                            replaceCurrent: true,
+                          });
+                        }}
+                      >
+                        Abort and send
+                      </button>
+                    ) : null}
+                    {draft.mergeTargetQuestionId && draft.mergePreview ? (
+                      <button
+                        type="button"
+                        className="secondary-button session-small-button"
+                        disabled={sending || draftBusyId !== null}
+                        onClick={() => {
+                          void handleMergeDraft(draft);
+                        }}
+                      >
+                        Merge and regenerate
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="text-button"
@@ -3212,14 +3845,27 @@ export function SessionWorkspace({
           </span>
           <div className="composer-actions">
             {snapshot.activeAttemptId ? (
-              <button
-                type="button"
-                className="secondary-button"
-                disabled={aborting}
-                onClick={handleAbort}
-              >
-                {aborting ? "Stopping…" : "Abort"}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={aborting || sending || draft.trim().length === 0}
+                  title="Retire the current stream, keep its partial text outside context, and send the typed draft now."
+                  onClick={() => {
+                    void submitQuestion(undefined, false, null, { replaceCurrent: true });
+                  }}
+                >
+                  Abort and send
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={aborting}
+                  onClick={handleAbort}
+                >
+                  {aborting ? "Stopping…" : "Abort"}
+                </button>
+              </>
             ) : (
               <button
                 type="button"

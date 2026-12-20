@@ -5,6 +5,7 @@ use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::ModelInfo;
+use crate::detection::DetectorSettings;
 
 pub const MAX_REVIEWED_TEXT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_SPOKEN_LANGUAGE: &str = "English";
@@ -235,6 +236,7 @@ pub struct InterviewState {
     pub interview_type: InterviewType,
     pub context_scope: ContextScope,
     pub transcription_language: TranscriptionLanguageConfig,
+    pub detector: DetectorSettings,
     pub resume: Option<ReviewedResume>,
     pub job_description: Option<ReviewedDocument>,
     pub selected_project_id: Option<String>,
@@ -246,6 +248,7 @@ impl Default for InterviewState {
             interview_type: InterviewType::default(),
             context_scope: ContextScope::default(),
             transcription_language: TranscriptionLanguageConfig::english(),
+            detector: DetectorSettings::default(),
             resume: None,
             job_description: None,
             selected_project_id: None,
@@ -259,11 +262,14 @@ impl InterviewState {
         interview_type: InterviewType,
         context_scope: ContextScope,
         transcription_language: TranscriptionLanguageConfig,
+        detector: DetectorSettings,
     ) -> Result<(), String> {
         let normalized = transcription_language.normalize()?;
+        let detector = detector.normalize()?;
         self.interview_type = interview_type;
         self.context_scope = context_scope;
         self.transcription_language = normalized;
+        self.detector = detector;
         Ok(())
     }
 
@@ -427,6 +433,7 @@ pub struct InterviewSnapshot {
     pub interview_type: InterviewType,
     pub language: String,
     pub transcription: TranscriptionLanguageConfig,
+    pub detection: DetectorSettings,
     pub context_scope: ContextScope,
     pub resume: Option<ReviewedDocumentSummary>,
     pub job_description: Option<ReviewedDocumentSummary>,
@@ -458,6 +465,7 @@ pub fn snapshot(state: &InterviewState, model: Option<&ModelInfo>) -> InterviewS
         interview_type: state.interview_type,
         language: state.transcription_language.display_label(),
         transcription: state.transcription_language.clone(),
+        detection: state.detector.clone(),
         context_scope: state.context_scope,
         resume,
         job_description,

@@ -6,17 +6,19 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::answer::{
     self, AnswerErrorCode, AnswerPlan, AnswerTransport, StreamOutcome, StreamStatus,
 };
+use crate::automation;
 use crate::catalog::{AnswerProvider, ModelInfo};
 use crate::context::{
     self, BuiltContext, ContextError, ContextSource, DispatchQuestion, TRUSTED_ANSWER_INSTRUCTIONS,
 };
+use crate::detection::{self, AutoThreading, DetectorSettings, HoldKind};
 use crate::glossary::Glossary;
 use crate::interview::{
     ContextScope, InterviewType, ProjectDetail, ProjectSummary, TranscriptionLanguageConfig,
@@ -133,6 +135,7 @@ pub enum RecordSource {
     SpeechDraft,
     ISaidNote,
     ProjectCorrection,
+    SpeechTranscript,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -210,6 +213,7 @@ pub struct AnswerAttempt {
     pub gemini_thinking: GeminiThinkingSetting,
     pub sources: Vec<ContextSource>,
     pub timing: AttemptTiming,
+    pub automatic: bool,
     #[serde(skip)]
     pub context_revision: u64,
     #[serde(skip)]
@@ -231,6 +235,16 @@ pub struct QuestionRecord {
     pub note: Option<ISaidNote>,
     pub attempts: Vec<AnswerAttempt>,
     pub local_notice: Option<LocalNoticeKind>,
+    pub withdrawn: bool,
+}
+
+impl QuestionRecord {
+    pub fn active_attempt_automatic(&self) -> bool {
+        self.attempts
+            .last()
+            .map(|attempt| attempt.automatic && attempt.status.is_active())
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -320,6 +334,9 @@ pub struct Session {
     pub interview_type: InterviewType,
     pub context_scope: ContextScope,
     pub transcription_language: TranscriptionLanguageConfig,
+    pub detector: DetectorSettings,
+    pub gemini_key_configured: bool,
+    pub gemini_credential_revision: u64,
     pub spoken_language: String,
     pub glossary: Glossary,
     pub listening: ListeningState,
@@ -341,6 +358,8 @@ pub struct Session {
     pub active_answer: Option<ActiveAnswer>,
     pub revision: u64,
     pub context_revision: u64,
+    pub manual_context_epoch: u64,
+    pub claimed_submissions: HashSet<String>,
     pub next_question_seq: u64,
     pub next_attempt_seq: u64,
     pub next_topic_seq: u64,
@@ -437,6 +456,7 @@ pub enum SendStatus {
     NeedsConflictResolution,
     NeedsScopeChoice,
     MemoryLimit,
+    Drafted,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -710,6 +730,11 @@ pub fn compute_memory_usage(session: &Session) -> MemoryUsage {
         used = used.saturating_add(correction.original_passage.len());
         used = used.saturating_add(correction.project_name.len());
     }
+    for record in &session.records {
+        if matches!(record.source, RecordSource::SpeechTranscript) {
+            used = used.saturating_add(record.text.len());
+        }
+    }
     for problem in session.topics.values() {
         if let Some(original) = &problem.original_task {
             used = used.saturating_add(original.text.len());
@@ -824,8 +849,28 @@ fn invalidate_context_after_change(session: &mut Session, mark_active: bool) {
     if mark_active {
         mark_active_attempt_context_changed(session);
     }
+    automation::invalidate_pending(
+        session,
+        "Session context changed; pending automatic work was invalidated. Fresh speech is required.",
+    );
+    session.manual_context_epoch = session.manual_context_epoch.wrapping_add(1).max(1);
     bump_context_revision(session);
     context::refresh_cache(session);
+}
+
+pub fn looks_like_personal(text: &str) -> bool {
+    looks_personal_question(text)
+}
+
+pub(crate) fn add_speech_transcript_record(session: &mut Session, text: String) {
+    let record_id = add_record(
+        session,
+        RecordSource::SpeechTranscript,
+        text,
+        None,
+        None,
+    );
+    let _ = record_id;
 }
 
 fn token_char(character: char) -> bool {
@@ -1588,6 +1633,7 @@ fn detect_requested_language(text: &str) -> Option<String> {
         )
         .expect("language intent regex")
     });
+    let mut best: Option<(usize, &'static str)> = None;
     for (canonical, variants) in LANGUAGE_ALIASES {
         for &variant in variants.iter() {
             let mut search_start = 0usize;
@@ -1613,8 +1659,10 @@ fn detect_requested_language(text: &str) -> Option<String> {
                         .into_iter()
                         .rev()
                         .collect();
-                    if intent.is_match(window.as_str()) {
-                        return Some((*canonical).to_string());
+                    if intent.is_match(window.as_str())
+                        && best.map(|(best_start, _)| start >= best_start).unwrap_or(true)
+                    {
+                        best = Some((start, *canonical));
                     }
                 }
                 search_start = start + variant.len();
@@ -1624,7 +1672,7 @@ fn detect_requested_language(text: &str) -> Option<String> {
             }
         }
     }
-    None
+    best.map(|(_, canonical)| canonical.to_string())
 }
 
 fn new_problem_record(topic_id: &str, question_id: &str, text: &str) -> ProblemRecord {
@@ -1901,6 +1949,7 @@ enum TopicDecision {
     New,
     Topic(String),
     Ambiguous,
+    Explicit { topic_id: String, reply_ids: Vec<String> },
 }
 
 fn validate_reply_to_ids(
@@ -2126,12 +2175,15 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
         interview_type: InterviewType,
         context_scope: ContextScope,
         transcription_language: TranscriptionLanguageConfig,
+        detector: DetectorSettings,
         resume_text: String,
         jd_text: String,
         resume_index: crate::interview::ResumeIndex,
         selected_project_id: Option<String>,
         manual_chat: bool,
         deepgram_saved: bool,
+        gemini_saved: bool,
+        gemini_credential_revision: u64,
     }
 
     let copy = {
@@ -2173,12 +2225,15 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
             interview_type: setup.interview.interview_type,
             context_scope: setup.interview.context_scope,
             transcription_language: setup.interview.transcription_language.clone(),
+            detector: setup.interview.detector.clone(),
             resume_text,
             jd_text: jd.text.clone(),
             resume_index: resume.index.clone(),
             selected_project_id,
             manual_chat: setup.manual_chat,
             deepgram_saved: setup.keys.deepgram,
+            gemini_saved: setup.keys.gemini,
+            gemini_credential_revision: setup.credential_revisions.gemini,
         }
     };
 
@@ -2207,9 +2262,17 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
         interview_type: copy.interview_type,
         context_scope: copy.context_scope,
         transcription_language: copy.transcription_language,
+        detector: copy.detector.clone(),
+        gemini_key_configured: copy.gemini_saved,
+        gemini_credential_revision: copy.gemini_credential_revision,
         spoken_language,
         glossary,
-        listening: ListeningState::new(deepgram_configured, copy.manual_chat),
+        listening: ListeningState::new(
+            deepgram_configured,
+            copy.manual_chat,
+            copy.gemini_saved,
+            copy.detector,
+        ),
         resume_text: Some(copy.resume_text),
         jd_text: Some(copy.jd_text),
         resume_index: Some(copy.resume_index),
@@ -2228,6 +2291,8 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
         active_answer: None,
         revision: 0,
         context_revision: 0,
+        manual_context_epoch: 0,
+        claimed_submissions: HashSet::new(),
         next_question_seq: 0,
         next_attempt_seq: 0,
         next_topic_seq: 0,
@@ -2314,6 +2379,516 @@ fn restore_selection(session: &mut Session, previous: Option<String>) {
     session.selected_project_id = previous;
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SendOptions {
+    pub reply_to_ids: Option<Vec<String>>,
+    pub record_as_speech: bool,
+    pub replace_current: bool,
+    pub submission_id: Option<String>,
+}
+
+pub(crate) fn retire_active_attempt(session: &mut Session, message: &str) {
+    let Some(active) = session.active_answer.take() else {
+        return;
+    };
+    let _ = active.cancel_tx.send(true);
+    if let Some(attempt) = find_attempt_mut(session, &active.question_id, &active.attempt_id) {
+        if attempt.status.is_active() {
+            attempt.status = AttemptStatus::Stopped;
+            attempt.error_code = Some(AnswerErrorCode::Stopped);
+            attempt.message = Some(message.to_string());
+            attempt.context_changed = true;
+        }
+    }
+    clear_problem_draft_reference(session, &active.question_id, &active.attempt_id);
+}
+
+pub(crate) fn prepare_dispatch_locked(
+    session: &mut Session,
+    session_id: u64,
+    input: DispatchInput,
+    sink: AnswerSink,
+) -> Result<PreparedQuestion, String> {
+    let DispatchInput {
+        text,
+        speech_draft_id,
+        record_as_speech,
+        reply_target,
+        forced_reply_to_ids,
+        forced_new_topic,
+        linked_code,
+        allow_personal_in_problem_only,
+        automatic,
+        base_revision: _,
+        submission_id,
+    } = input;
+    let text = match speech_draft_id.as_deref() {
+        Some(draft_id) => {
+            let draft_text = listening::draft_text(session, draft_id)
+                .ok_or_else(|| "That speech draft is no longer available.".to_string())?;
+            validate_question_text(&draft_text)?
+        }
+        None => validate_question_text(&text)?,
+    };
+    if let Some(submission) = submission_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        if session.claimed_submissions.contains(submission) {
+            return Err("This request was already sent.".to_string());
+        }
+    }
+    if session.active_answer.is_some() {
+        return Err("Abort the current answer before sending another question.".to_string());
+    }
+    let memory_before = compute_memory_usage(session);
+    if memory_before.exceeded
+        || memory_before
+            .used_bytes
+            .saturating_add(text.len())
+            .saturating_add(1024)
+            > SESSION_MEMORY_LIMIT_BYTES
+    {
+        return Ok(PreparedQuestion {
+            outcome: SendQuestionOutcome::memory_limit(
+                "The session reached its in-memory limit. Existing text is preserved; End Session releases it."
+                    .to_string(),
+            ),
+            snapshot: None,
+            task: None,
+        });
+    }
+
+    let previous_has_no_note = session
+        .questions
+        .last()
+        .map(|question| question.note.is_none())
+        .unwrap_or(true);
+    let local_spoken_unknown =
+        is_what_did_you_say_question(&text) && previous_has_no_note;
+
+    if !local_spoken_unknown
+        && session.context_scope == ContextScope::ProblemOnly
+        && looks_personal_question(&text)
+        && !allow_personal_in_problem_only
+    {
+        let prompt = GroundingPrompt::empty(
+            GroundingPromptKind::ScopeChoice,
+            "This looks like a personal question. Problem only omits the reviewed résumé and job description. Switch scope with a review, or stay in Problem only for this message.",
+        );
+        return Ok(PreparedQuestion {
+            outcome: SendQuestionOutcome::prompt(SendStatus::NeedsScopeChoice, prompt),
+            snapshot: None,
+            task: None,
+        });
+    }
+
+    let decision = if forced_new_topic {
+        TopicDecision::New
+    } else if let Some(ids) = forced_reply_to_ids
+        .as_ref()
+        .filter(|ids| !ids.is_empty())
+    {
+        let mut latest: Option<&QuestionRecord> = None;
+        for id in ids {
+            let Some(question) = session
+                .questions
+                .iter()
+                .find(|question| &question.id == id)
+            else {
+                return Err("A linked question is missing from this session.".to_string());
+            };
+            if latest
+                .map(|current| current.sequence < question.sequence)
+                .unwrap_or(true)
+            {
+                latest = Some(question);
+            }
+        }
+        let topic_id = latest
+            .map(|question| question.topic_id.clone())
+            .ok_or_else(|| "A linked question is missing from this session.".to_string())?;
+        if !session.topics.contains_key(&topic_id) {
+            return Err("That problem is no longer in this session.".to_string());
+        }
+        TopicDecision::Explicit {
+            topic_id,
+            reply_ids: ids.clone(),
+        }
+    } else {
+        classify_topic(session, &text, reply_target.as_ref())?
+    };
+    if matches!(&decision, TopicDecision::Ambiguous) {
+        let mut prompt = GroundingPrompt::empty(
+            GroundingPromptKind::ReplyTo,
+            "Choose whether this message continues a problem or starts a new one.",
+        );
+        prompt.topics = topic_summaries(session);
+        return Ok(PreparedQuestion {
+            outcome: SendQuestionOutcome::prompt(SendStatus::NeedsReplyTo, prompt),
+            snapshot: None,
+            task: None,
+        });
+    }
+
+    let linked_snippet = match &linked_code {
+        Some(reference) => Some(linked_snippet_from_ref(session, reference)?),
+        None => None,
+    };
+
+    let question_seq = session.next_question_seq.wrapping_add(1).max(1);
+    let question_id = format!("Q{question_seq}");
+    let record_seq = session.next_record_seq.wrapping_add(1).max(1);
+    let record_id = format!("R{record_seq}");
+    let attempt_seq = session.next_attempt_seq.wrapping_add(1).max(1);
+    let attempt_id = format!("A{attempt_seq}");
+    let new_topic_seq = session.next_topic_seq.wrapping_add(1).max(1);
+    let new_topic_id = format!("T{new_topic_seq}");
+
+    let (target_topic_id, mut problem_candidate, problem_changed, reply_to_ids, new_topic) =
+        match decision {
+            TopicDecision::New => {
+                let candidate = new_problem_record(&new_topic_id, &question_id, &text);
+                (new_topic_id.clone(), candidate, true, Vec::new(), true)
+            }
+            TopicDecision::Topic(topic_id) => {
+                let existing = session.topics.get(&topic_id).ok_or_else(|| {
+                    "That problem is no longer in this session.".to_string()
+                })?;
+                let (candidate, changed) =
+                    apply_problem_updates(existing, &question_id, &text);
+                let reply_ids: Vec<String> =
+                    last_question_id_for_topic(session, &topic_id)
+                        .into_iter()
+                        .collect();
+                (topic_id, candidate, changed, reply_ids, false)
+            }
+            TopicDecision::Explicit { topic_id, reply_ids } => {
+                let existing = session.topics.get(&topic_id).ok_or_else(|| {
+                    "That problem is no longer in this session.".to_string()
+                })?;
+                let (candidate, changed) =
+                    apply_problem_updates(existing, &question_id, &text);
+                (topic_id, candidate, changed, reply_ids, false)
+            }
+            TopicDecision::Ambiguous => unreachable!(),
+        };
+    validate_reply_to_ids(session, &question_id, &reply_to_ids)?;
+
+    let effective_mode = session.response_override;
+    let language_preference = session.code_language_preference.clone();
+
+    let mut auto_project_id: Option<String> = None;
+    if !local_spoken_unknown && session.context_scope == ContextScope::InterviewContext {
+        let analysis = analyze_grounding(session, &text);
+        auto_project_id = analysis.auto_project_id;
+        if let Some(prompt) = analysis.prompt {
+            let status = match prompt.kind {
+                GroundingPromptKind::ReplyTo => SendStatus::NeedsReplyTo,
+                GroundingPromptKind::ProjectChoice => SendStatus::NeedsProjectChoice,
+                GroundingPromptKind::TechnologyChoice => SendStatus::NeedsTechnologyChoice,
+                GroundingPromptKind::AskDatabase => SendStatus::NeedsDatabaseClarification,
+                GroundingPromptKind::Conflict => SendStatus::NeedsConflictResolution,
+                GroundingPromptKind::ScopeChoice => SendStatus::NeedsScopeChoice,
+            };
+            return Ok(PreparedQuestion {
+                outcome: SendQuestionOutcome::prompt(status, prompt),
+                snapshot: None,
+                task: None,
+            });
+        }
+    }
+
+    let previous_selected = session.selected_project_id.clone();
+    if let Some(project_id) = &auto_project_id {
+        session.selected_project_id = Some(project_id.clone());
+    }
+
+    let built: Option<BuiltContext> = if local_spoken_unknown {
+        None
+    } else {
+        let dispatch = DispatchQuestion {
+            question_id: question_id.as_str(),
+            record_id: record_id.as_str(),
+            text: text.as_str(),
+            response_mode: effective_mode,
+            language_preference: language_preference.as_deref(),
+            topic_id: target_topic_id.as_str(),
+            reply_to_ids: reply_to_ids.as_slice(),
+            linked_snippet: linked_snippet.as_ref(),
+            problem_override: Some(&problem_candidate),
+        };
+        match context::build_dispatch_context(session, &dispatch) {
+            Ok(context) => Some(context),
+            Err(error) => {
+                restore_selection(session, previous_selected.clone());
+                return Err(context_error_message(error));
+            }
+        }
+    };
+
+    let snippet_bytes = linked_snippet
+        .as_ref()
+        .map(|snippet| snippet.code.len())
+        .unwrap_or(0);
+    let base_memory_after = memory_before
+        .used_bytes
+        .saturating_add(text.len())
+        .saturating_add(snippet_bytes);
+    let available_answer_bytes = SESSION_MEMORY_LIMIT_BYTES
+        .saturating_sub(base_memory_after)
+        .min(MAX_ANSWER_BYTES);
+    if !local_spoken_unknown && available_answer_bytes == 0 {
+        restore_selection(session, previous_selected.clone());
+        return Ok(PreparedQuestion {
+            outcome: SendQuestionOutcome::memory_limit(
+                "The session reached its in-memory limit. Existing text is preserved; End Session releases it."
+                    .to_string(),
+            ),
+            snapshot: None,
+            task: None,
+        });
+    }
+
+    let record_source = if record_as_speech || speech_draft_id.is_some() {
+        RecordSource::SpeechDraft
+    } else {
+        RecordSource::TypedMessage
+    };
+    if let Some(draft_id) = speech_draft_id.as_deref() {
+        listening::remove_draft_for_submission(session, draft_id)?;
+    }
+
+    session.next_question_seq = question_seq;
+    session.next_attempt_seq = attempt_seq;
+    session.next_record_seq = record_seq;
+    if new_topic {
+        session.next_topic_seq = new_topic_seq;
+        session.topics.insert(target_topic_id.clone(), problem_candidate);
+        session.topic_order.push(target_topic_id.clone());
+    } else if problem_changed {
+        session.topics.insert(target_topic_id.clone(), problem_candidate);
+    }
+    session.active_topic_id = Some(target_topic_id.clone());
+    session.response_override = ResponseMode::Auto;
+
+    session.records.push(Record {
+        record_id: record_id.clone(),
+        session_id,
+        sequence: record_seq,
+        source: record_source,
+        text: text.clone(),
+        revision: 1,
+        state: RecordState::Committed,
+        linked_question_id: Some(question_id.clone()),
+        linked_record_id: None,
+    });
+
+    let question_index = session.questions.len();
+    session.questions.push(QuestionRecord {
+        id: question_id.clone(),
+        record_id: record_id.clone(),
+        sequence: question_seq,
+        topic_id: target_topic_id.clone(),
+        reply_to_ids: reply_to_ids.clone(),
+        text: text.clone(),
+        language_preference: language_preference.clone(),
+        response_mode: effective_mode,
+        linked_snippet: linked_snippet.clone(),
+        note: None,
+        attempts: Vec::new(),
+        local_notice: if local_spoken_unknown {
+            Some(LocalNoticeKind::SpokenUnknown)
+        } else {
+            None
+        },
+        withdrawn: false,
+    });
+
+    bump_context_revision(session);
+    context::refresh_cache(session);
+
+    let mut task_data: Option<(
+        String,
+        String,
+        String,
+        u64,
+        AnswerProvider,
+        ModelInfo,
+        Vec<String>,
+        bool,
+        GeminiThinkingSetting,
+        u64,
+        usize,
+        watch::Receiver<bool>,
+    )> = None;
+
+    if local_spoken_unknown {
+        let attempt = AnswerAttempt {
+            id: attempt_id.clone(),
+            sequence: attempt_seq,
+            status: AttemptStatus::Completed,
+            text: "I don't have a confirmed record of what was said aloud. Choose I said… to add the wording you reported, or show the last suggestion locally. A suggestion is not treated as your words.".to_string(),
+            delta_seq: 0,
+            error_code: None,
+            message: None,
+            retry_after_secs: None,
+            retry_available_at_ms: None,
+            context_changed: false,
+            origin: AttemptOrigin::LocalNotice,
+            response_mode: effective_mode,
+            language_preference: language_preference.clone(),
+            provider: None,
+            model_id: None,
+            model_name: None,
+            prefer_low_latency: false,
+            gemini_thinking: GeminiThinkingSetting::ProviderDefault,
+            sources: Vec::new(),
+            timing: AttemptTiming::default(),
+            automatic: false,
+            context_revision: session.context_revision,
+            operation_id: 0,
+        };
+        session.questions[question_index].attempts.push(attempt);
+    } else {
+        let operation_id = session.next_operation_id.wrapping_add(1).max(1);
+        session.next_operation_id = operation_id;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let context = built.expect("provider context built");
+        let attempt = AnswerAttempt {
+            id: attempt_id.clone(),
+            sequence: attempt_seq,
+            status: AttemptStatus::Starting,
+            text: String::new(),
+            delta_seq: 0,
+            error_code: None,
+            message: None,
+            retry_after_secs: None,
+            retry_available_at_ms: None,
+            context_changed: false,
+            origin: AttemptOrigin::Provider,
+            response_mode: effective_mode,
+            language_preference: language_preference.clone(),
+            provider: Some(session.provider),
+            model_id: Some(session.model.id.clone()),
+            model_name: Some(session.model.name.clone()),
+            prefer_low_latency: session.prefer_low_latency,
+            gemini_thinking: session.gemini_thinking,
+            sources: context.sources.clone(),
+            timing: AttemptTiming {
+                request_started_at_session_ms: Some(elapsed_session_ms(session)),
+                first_visible_text_ms: None,
+                first_code_line_ms: None,
+                total_ms: None,
+            },
+            automatic,
+            context_revision: session.context_revision,
+            operation_id,
+        };
+        session.questions[question_index].attempts.push(attempt);
+        session.active_answer = Some(ActiveAnswer {
+            question_id: question_id.clone(),
+            attempt_id: attempt_id.clone(),
+            operation_id,
+            cancel_tx,
+        });
+        task_data = Some((
+            question_id.clone(),
+            attempt_id.clone(),
+            target_topic_id.clone(),
+            operation_id,
+            session.provider,
+            session.model.clone(),
+            context.parts,
+            session.prefer_low_latency,
+            session.gemini_thinking,
+            session.credential_revision,
+            available_answer_bytes,
+            cancel_rx,
+        ));
+    }
+
+    if let Some(submission) = submission_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if session.claimed_submissions.len() > 512 {
+            session.claimed_submissions.clear();
+        }
+        session.claimed_submissions.insert(submission.to_string());
+    }
+
+    bump_revision(session);
+    let snapshot = snapshot_of(session);
+    let task = task_data.map(
+        |(
+            question_id,
+            attempt_id,
+            _topic_id,
+            operation_id,
+            provider,
+            model,
+            parts,
+            prefer_low_latency,
+            gemini_thinking,
+            credential_revision,
+            max_answer_bytes,
+            cancel_rx,
+        )| PendingAnswerTask {
+            session_id,
+            question_id,
+            attempt_id,
+            operation_id,
+            provider,
+            model,
+            parts,
+            prefer_low_latency,
+            gemini_thinking,
+            credential_revision,
+            max_answer_bytes,
+            cancel_rx,
+            sink: sink.clone(),
+        },
+    );
+    Ok(PreparedQuestion {
+        outcome: SendQuestionOutcome::accepted(),
+        snapshot: Some(snapshot),
+        task,
+    })
+}
+
+pub(crate) fn finish_prepared(
+    app: &AppHandle,
+    state: &AppState,
+    prepared: PreparedQuestion,
+    sink: AnswerSink,
+) -> Result<SendQuestionOutcome, String> {
+    let PreparedQuestion {
+        outcome,
+        snapshot,
+        task,
+    } = prepared;
+    if let Some(snapshot) = snapshot {
+        if !sink.send(AnswerChannelEvent::Accepted { snapshot }) {
+            if let Some(task) = task.as_ref() {
+                fail_accepted_attempt(
+                    state,
+                    task.session_id,
+                    &task.question_id,
+                    &task.attempt_id,
+                    task.operation_id,
+                );
+            }
+            return Err("The session view could not be updated.".to_string());
+        }
+    }
+    if let Some(task) = task {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            run_answer_task(app_handle, task).await;
+        });
+    }
+    Ok(outcome)
+}
+
 pub fn send_question(
     app: &AppHandle,
     state: &AppState,
@@ -2324,406 +2899,249 @@ pub fn send_question(
     base_revision: u64,
     allow_personal_in_problem_only: bool,
     speech_draft_id: Option<String>,
+    options: SendOptions,
     channel: Channel<AnswerChannelEvent>,
 ) -> Result<SendQuestionOutcome, String> {
-    struct PendingQuestion {
-        snapshot: SessionSnapshot,
-        task: Option<PendingAnswerTask>,
-    }
-
-    let pending = {
+    let sink = AnswerSink::from_channel(channel);
+    let prepared = {
         let mut store = lock_store(state);
         let session = session_mut(&mut store, session_id, Some(base_revision))?;
-        let text = match speech_draft_id.as_deref() {
-            Some(draft_id) => {
-                let draft_text = listening::draft_text(session, draft_id)
-                    .ok_or_else(|| "That speech draft is no longer available.".to_string())?;
-                validate_question_text(&draft_text)?
-            }
-            None => validate_question_text(&text)?,
-        };
-        if session.active_answer.is_some() {
-            return Err("Abort the current answer before sending another question.".to_string());
-        }
-        let memory_before = compute_memory_usage(session);
-        if memory_before.exceeded
-            || memory_before
-                .used_bytes
-                .saturating_add(text.len())
-                .saturating_add(1024)
-                > SESSION_MEMORY_LIMIT_BYTES
-        {
-            return Ok(SendQuestionOutcome::memory_limit(
-                "The session reached its in-memory limit. Existing text is preserved; End Session releases it."
-                    .to_string(),
-            ));
-        }
-
-        let previous_has_no_note = session
-            .questions
-            .last()
-            .map(|question| question.note.is_none())
-            .unwrap_or(true);
-        let local_spoken_unknown =
-            is_what_did_you_say_question(&text) && previous_has_no_note;
-
-        if !local_spoken_unknown
-            && session.context_scope == ContextScope::ProblemOnly
-            && looks_personal_question(&text)
-            && !allow_personal_in_problem_only
-        {
-            let prompt = GroundingPrompt::empty(
-                GroundingPromptKind::ScopeChoice,
-                "This looks like a personal question. Problem only omits the reviewed résumé and job description. Switch scope with a review, or stay in Problem only for this message.",
+        if options.replace_current {
+            retire_active_attempt(
+                session,
+                "Stopped so the manual question could be sent.",
             );
-            return Ok(SendQuestionOutcome::prompt(
-                SendStatus::NeedsScopeChoice,
-                prompt,
-            ));
         }
-
-        let decision = classify_topic(session, &text, reply_target.as_ref())?;
-        if matches!(&decision, TopicDecision::Ambiguous) {
-            let mut prompt = GroundingPrompt::empty(
-                GroundingPromptKind::ReplyTo,
-                "Choose whether this message continues a problem or starts a new one.",
-            );
-            prompt.topics = topic_summaries(session);
-            return Ok(SendQuestionOutcome::prompt(
-                SendStatus::NeedsReplyTo,
-                prompt,
-            ));
-        }
-
-        let linked_snippet = match &linked_code {
-            Some(reference) => Some(linked_snippet_from_ref(session, reference)?),
-            None => None,
+        let input = DispatchInput {
+            text,
+            speech_draft_id,
+            record_as_speech: options.record_as_speech,
+            reply_target,
+            forced_reply_to_ids: options.reply_to_ids,
+            forced_new_topic: false,
+            linked_code,
+            allow_personal_in_problem_only,
+            automatic: false,
+            base_revision: Some(base_revision),
+            submission_id: options.submission_id,
         };
-
-        let question_seq = session.next_question_seq.wrapping_add(1).max(1);
-        let question_id = format!("Q{question_seq}");
-        let record_seq = session.next_record_seq.wrapping_add(1).max(1);
-        let record_id = format!("R{record_seq}");
-        let attempt_seq = session.next_attempt_seq.wrapping_add(1).max(1);
-        let attempt_id = format!("A{attempt_seq}");
-        let new_topic_seq = session.next_topic_seq.wrapping_add(1).max(1);
-        let new_topic_id = format!("T{new_topic_seq}");
-
-        let (target_topic_id, mut problem_candidate, problem_changed, reply_to_ids, new_topic) =
-            match decision {
-                TopicDecision::New => {
-                    let candidate = new_problem_record(&new_topic_id, &question_id, &text);
-                    (
-                        new_topic_id.clone(),
-                        candidate,
-                        true,
-                        Vec::new(),
-                        true,
-                    )
-                }
-                TopicDecision::Topic(topic_id) => {
-                    let existing = session.topics.get(&topic_id).ok_or_else(|| {
-                        "That problem is no longer in this session.".to_string()
-                    })?;
-                    let (candidate, changed) =
-                        apply_problem_updates(existing, &question_id, &text);
-                    let reply_ids: Vec<String> =
-                        last_question_id_for_topic(session, &topic_id)
-                            .into_iter()
-                            .collect();
-                    (topic_id, candidate, changed, reply_ids, false)
-                }
-                TopicDecision::Ambiguous => unreachable!(),
-            };
-        validate_reply_to_ids(session, &question_id, &reply_to_ids)?;
-
-        let effective_mode = session.response_override;
-        let language_preference = session.code_language_preference.clone();
-
-        let mut auto_project_id: Option<String> = None;
-        if !local_spoken_unknown
-            && session.context_scope == ContextScope::InterviewContext
-        {
-            let analysis = analyze_grounding(session, &text);
-            auto_project_id = analysis.auto_project_id;
-            if let Some(prompt) = analysis.prompt {
-                let status = match prompt.kind {
-                    GroundingPromptKind::ReplyTo => SendStatus::NeedsReplyTo,
-                    GroundingPromptKind::ProjectChoice => SendStatus::NeedsProjectChoice,
-                    GroundingPromptKind::TechnologyChoice => {
-                        SendStatus::NeedsTechnologyChoice
-                    }
-                    GroundingPromptKind::AskDatabase => {
-                        SendStatus::NeedsDatabaseClarification
-                    }
-                    GroundingPromptKind::Conflict => SendStatus::NeedsConflictResolution,
-                    GroundingPromptKind::ScopeChoice => SendStatus::NeedsScopeChoice,
-                };
-                return Ok(SendQuestionOutcome::prompt(status, prompt));
-            }
-        }
-
-        let previous_selected = session.selected_project_id.clone();
-        if let Some(project_id) = &auto_project_id {
-            session.selected_project_id = Some(project_id.clone());
-        }
-
-        let built: Option<BuiltContext> = if local_spoken_unknown {
-            None
-        } else {
-            let dispatch = DispatchQuestion {
-                question_id: question_id.as_str(),
-                record_id: record_id.as_str(),
-                text: text.as_str(),
-                response_mode: effective_mode,
-                language_preference: language_preference.as_deref(),
-                topic_id: target_topic_id.as_str(),
-                reply_to_ids: reply_to_ids.as_slice(),
-                linked_snippet: linked_snippet.as_ref(),
-                problem_override: Some(&problem_candidate),
-            };
-            match context::build_dispatch_context(session, &dispatch) {
-                Ok(context) => Some(context),
-                Err(error) => {
-                    restore_selection(session, previous_selected.clone());
-                    return Err(context_error_message(error));
-                }
-            }
-        };
-
-        let snippet_bytes = linked_snippet
-            .as_ref()
-            .map(|snippet| snippet.code.len())
-            .unwrap_or(0);
-        let base_memory_after = memory_before
-            .used_bytes
-            .saturating_add(text.len())
-            .saturating_add(snippet_bytes);
-        let available_answer_bytes = SESSION_MEMORY_LIMIT_BYTES
-            .saturating_sub(base_memory_after)
-            .min(MAX_ANSWER_BYTES);
-        if !local_spoken_unknown && available_answer_bytes == 0 {
-            restore_selection(session, previous_selected.clone());
-            return Ok(SendQuestionOutcome::memory_limit(
-                "The session reached its in-memory limit. Existing text is preserved; End Session releases it."
-                    .to_string(),
-            ));
-        }
-
-        let record_source = if speech_draft_id.is_some() {
-            RecordSource::SpeechDraft
-        } else {
-            RecordSource::TypedMessage
-        };
-        if let Some(draft_id) = speech_draft_id.as_deref() {
-            listening::remove_draft_for_submission(session, draft_id)?;
-        }
-
-        session.next_question_seq = question_seq;
-        session.next_attempt_seq = attempt_seq;
-        session.next_record_seq = record_seq;
-        if new_topic {
-            session.next_topic_seq = new_topic_seq;
-            session.topics.insert(target_topic_id.clone(), problem_candidate);
-            session.topic_order.push(target_topic_id.clone());
-        } else if problem_changed {
-            session.topics.insert(target_topic_id.clone(), problem_candidate);
-        }
-        session.active_topic_id = Some(target_topic_id.clone());
-        session.response_override = ResponseMode::Auto;
-
-        session.records.push(Record {
-            record_id: record_id.clone(),
-            session_id,
-            sequence: record_seq,
-            source: record_source,
-            text: text.clone(),
-            revision: 1,
-            state: RecordState::Committed,
-            linked_question_id: Some(question_id.clone()),
-            linked_record_id: None,
-        });
-
-        let question_index = session.questions.len();
-        session.questions.push(QuestionRecord {
-            id: question_id.clone(),
-            record_id: record_id.clone(),
-            sequence: question_seq,
-            topic_id: target_topic_id.clone(),
-            reply_to_ids: reply_to_ids.clone(),
-            text: text.clone(),
-            language_preference: language_preference.clone(),
-            response_mode: effective_mode,
-            linked_snippet: linked_snippet.clone(),
-            note: None,
-            attempts: Vec::new(),
-            local_notice: if local_spoken_unknown {
-                Some(LocalNoticeKind::SpokenUnknown)
-            } else {
-                None
-            },
-        });
-
-        bump_context_revision(session);
-        context::refresh_cache(session);
-
-        let mut task_data: Option<(
-            String,
-            String,
-            String,
-            u64,
-            AnswerProvider,
-            ModelInfo,
-            Vec<String>,
-            bool,
-            GeminiThinkingSetting,
-            u64,
-            usize,
-            watch::Receiver<bool>,
-        )> = None;
-
-        if local_spoken_unknown {
-            let attempt = AnswerAttempt {
-                id: attempt_id.clone(),
-                sequence: attempt_seq,
-                status: AttemptStatus::Completed,
-                text: "I don't have a confirmed record of what was said aloud. Choose I said… to add the wording you reported, or show the last suggestion locally. A suggestion is not treated as your words.".to_string(),
-                delta_seq: 0,
-                error_code: None,
-                message: None,
-                retry_after_secs: None,
-                retry_available_at_ms: None,
-                context_changed: false,
-                origin: AttemptOrigin::LocalNotice,
-                response_mode: effective_mode,
-                language_preference: language_preference.clone(),
-                provider: None,
-                model_id: None,
-                model_name: None,
-                prefer_low_latency: false,
-                gemini_thinking: GeminiThinkingSetting::ProviderDefault,
-                sources: Vec::new(),
-                timing: AttemptTiming::default(),
-                context_revision: session.context_revision,
-                operation_id: 0,
-            };
-            session.questions[question_index].attempts.push(attempt);
-        } else {
-            let operation_id = session.next_operation_id.wrapping_add(1).max(1);
-            session.next_operation_id = operation_id;
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            let context = built.expect("provider context built");
-            let attempt = AnswerAttempt {
-                id: attempt_id.clone(),
-                sequence: attempt_seq,
-                status: AttemptStatus::Starting,
-                text: String::new(),
-                delta_seq: 0,
-                error_code: None,
-                message: None,
-                retry_after_secs: None,
-                retry_available_at_ms: None,
-                context_changed: false,
-                origin: AttemptOrigin::Provider,
-                response_mode: effective_mode,
-                language_preference: language_preference.clone(),
-                provider: Some(session.provider),
-                model_id: Some(session.model.id.clone()),
-                model_name: Some(session.model.name.clone()),
-                prefer_low_latency: session.prefer_low_latency,
-                gemini_thinking: session.gemini_thinking,
-                sources: context.sources.clone(),
-                timing: AttemptTiming {
-                    request_started_at_session_ms: Some(elapsed_session_ms(session)),
-                    first_visible_text_ms: None,
-                    first_code_line_ms: None,
-                    total_ms: None,
-                },
-                context_revision: session.context_revision,
-                operation_id,
-            };
-            session.questions[question_index].attempts.push(attempt);
-            session.active_answer = Some(ActiveAnswer {
-                question_id: question_id.clone(),
-                attempt_id: attempt_id.clone(),
-                operation_id,
-                cancel_tx,
-            });
-            task_data = Some((
-                question_id.clone(),
-                attempt_id.clone(),
-                target_topic_id.clone(),
-                operation_id,
-                session.provider,
-                session.model.clone(),
-                context.parts,
-                session.prefer_low_latency,
-                session.gemini_thinking,
-                session.credential_revision,
-                available_answer_bytes,
-                cancel_rx,
-            ));
-        }
-
-        bump_revision(session);
-        let snapshot = snapshot_of(session);
-        let task = task_data.map(
-            |(
-                question_id,
-                attempt_id,
-                _topic_id,
-                operation_id,
-                provider,
-                model,
-                parts,
-                prefer_low_latency,
-                gemini_thinking,
-                credential_revision,
-                max_answer_bytes,
-                cancel_rx,
-            )| PendingAnswerTask {
-                session_id,
-                question_id,
-                attempt_id,
-                operation_id,
-                provider,
-                model,
-                parts,
-                prefer_low_latency,
-                gemini_thinking,
-                credential_revision,
-                max_answer_bytes,
-                cancel_rx,
-                channel: channel.clone(),
-            },
-        );
-        PendingQuestion { snapshot, task }
+        prepare_dispatch_locked(session, session_id, input, sink.clone())?
     };
+    finish_prepared(app, state, prepared, sink)
+}
 
-    if channel
-        .send(AnswerChannelEvent::Accepted {
-            snapshot: pending.snapshot,
-        })
-        .is_err()
-    {
-        if let Some(task) = pending.task.as_ref() {
-            fail_accepted_attempt(
-                state,
-                task.session_id,
-                &task.question_id,
-                &task.attempt_id,
-                task.operation_id,
+pub fn send_question_from_send_now(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: u64,
+    text: String,
+    _base_revision: u64,
+    channel: Channel<AnswerChannelEvent>,
+) -> Result<SendQuestionOutcome, String> {
+    let sink = AnswerSink::from_channel(channel);
+    let prepared = {
+        let mut store = lock_store(state);
+        let session = session_mut(&mut store, session_id, None)?;
+        let input = DispatchInput {
+            text,
+            speech_draft_id: None,
+            record_as_speech: true,
+            reply_target: None,
+            forced_reply_to_ids: None,
+            forced_new_topic: false,
+            linked_code: None,
+            allow_personal_in_problem_only: false,
+            automatic: false,
+            base_revision: None,
+            submission_id: None,
+        };
+        prepare_dispatch_locked(session, session_id, input, sink.clone())?
+    };
+    finish_prepared(app, state, prepared, sink)
+}
+
+pub fn send_queued_automatic(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: u64,
+    base_revision: u64,
+    channel: Channel<AnswerChannelEvent>,
+) -> Result<SendQuestionOutcome, String> {
+    let sink = AnswerSink::from_channel(channel);
+    let prepared = {
+        let mut store = lock_store(state);
+        let session = session_mut(&mut store, session_id, Some(base_revision))?;
+        let queued = session
+            .listening
+            .automation
+            .queued
+            .take()
+            .ok_or_else(|| "There is no queued automatic question to send.".to_string())?;
+        if session.active_answer.is_some() {
+            retire_active_attempt(
+                session,
+                "Stopped so the queued question could be sent.",
             );
         }
-        return Err("The session view could not be updated.".to_string());
+        let input = DispatchInput {
+            text: queued.spec.text.clone(),
+            speech_draft_id: None,
+            record_as_speech: true,
+            reply_target: None,
+            forced_reply_to_ids: match &queued.spec.threading {
+                AutoThreading::ReplyTo(ids) => Some(ids.clone()),
+                _ => None,
+            },
+            forced_new_topic: matches!(&queued.spec.threading, AutoThreading::NewTopic),
+            linked_code: None,
+            allow_personal_in_problem_only: false,
+            automatic: false,
+            base_revision: None,
+            submission_id: None,
+        };
+        match prepare_dispatch_locked(session, session_id, input, sink.clone()) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                let gap_value = session.listening.gap;
+                let draft_id = listening::add_draft_full(
+                    session,
+                    queued.spec.text.as_str(),
+                    listening::SpeechDraftOrigin::FinalTurn,
+                    true,
+                    gap_value,
+                    true,
+                    Some(reason.clone()),
+                    Some(HoldKind::QueuedContextChanged),
+                    Vec::new(),
+                    None,
+                    None,
+                    Some(queued.spec.route.as_str().to_string()),
+                );
+                bump_revision(session);
+                session.listening.touch();
+                return Err(if draft_id.is_some() {
+                    format!("{reason} The queued speech was kept as a draft for review.")
+                } else {
+                    reason
+                });
+            }
+        }
+    };
+    finish_prepared(app, state, prepared, sink)
+}
+
+pub fn clear_queued_automatic(
+    state: &AppState,
+    session_id: u64,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let mut store = lock_store(state);
+    let session = session_mut(&mut store, session_id, Some(base_revision))?;
+    if session.listening.automation.queued.take().is_none() {
+        return Err("There is no queued automatic question to cancel.".to_string());
     }
-    if let Some(task) = pending.task {
-        let app_handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            run_answer_task(app_handle, task).await;
-        });
-    }
-    Ok(SendQuestionOutcome::accepted())
+    bump_revision(session);
+    session.listening.touch();
+    Ok(snapshot_of(session))
+}
+
+pub fn merge_and_regenerate(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: u64,
+    draft_id: String,
+    base_revision: u64,
+    channel: Channel<AnswerChannelEvent>,
+) -> Result<SendQuestionOutcome, String> {
+    let sink = AnswerSink::from_channel(channel);
+    let prepared = {
+        let mut store = lock_store(state);
+        let session = session_mut(&mut store, session_id, Some(base_revision))?;
+        let draft = session
+            .listening
+            .drafts
+            .iter()
+            .find(|draft| draft.id == draft_id)
+            .cloned()
+            .ok_or_else(|| "That speech draft is no longer available.".to_string())?;
+        let target_id = draft
+            .merge_target_question_id
+            .clone()
+            .ok_or_else(|| "This draft does not have an earlier question to merge with.".to_string())?;
+        let merged_text = draft
+            .merge_preview
+            .clone()
+            .unwrap_or_else(|| {
+                let original = session
+                    .questions
+                    .iter()
+                    .find(|question| question.id == target_id)
+                    .map(|question| question.text.clone())
+                    .unwrap_or_default();
+                format!("{original}\n\nAdditional constraint or correction: {}", draft.text)
+            });
+        if session.active_answer.is_some() {
+            retire_active_attempt(
+                session,
+                "Retired so the merged request could be regenerated.",
+            );
+        }
+        // Retire the obsolete target suggestion outside future context.
+        if let Some(question) = session
+            .questions
+            .iter_mut()
+            .find(|question| question.id == target_id)
+        {
+            if let Some(attempt) = question.attempts.iter_mut().rev().find(|attempt| {
+                attempt.origin == AttemptOrigin::Provider && attempt.status == AttemptStatus::Completed
+            }) {
+                attempt.context_changed = true;
+            }
+        }
+        invalidate_context_after_change(session, false);
+        session.listening.drafts.retain(|entry| entry.id != draft_id);
+        session.listening.touch();
+        let input = DispatchInput {
+            text: merged_text,
+            speech_draft_id: None,
+            record_as_speech: true,
+            reply_target: None,
+            forced_reply_to_ids: None,
+            forced_new_topic: false,
+            linked_code: None,
+            allow_personal_in_problem_only: false,
+            automatic: false,
+            base_revision: None,
+            submission_id: None,
+        };
+        // Explicitly reply to the merged target question.
+        let input = DispatchInput {
+            forced_reply_to_ids: Some(vec![target_id]),
+            ..input
+        };
+        match prepare_dispatch_locked(session, session_id, input, sink.clone()) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                let _ = listening::add_draft_full(
+                    session,
+                    draft.text.as_str(),
+                    draft.origin,
+                    true,
+                    draft.gap,
+                    true,
+                    Some(reason.clone()),
+                    Some(HoldKind::ConstraintAfterDispatch),
+                    draft.reference_candidates.clone(),
+                    draft.merge_target_question_id.clone(),
+                    draft.merge_preview.clone(),
+                    draft.detected_route.clone(),
+                );
+                bump_revision(session);
+                return Err(reason);
+            }
+        }
+    };
+    finish_prepared(app, state, prepared, sink)
 }
 
 pub fn abort_answer(
@@ -2749,6 +3167,11 @@ pub fn abort_answer(
         }
         session.response_override = ResponseMode::Auto;
         session.automation_held = true;
+        automation::invalidate_pending(
+            session,
+            "Answer was aborted; pending automatic work was invalidated. Review unsent speech before sending.",
+        );
+        bump_revision(session);
     }
     Ok(())
 }
@@ -2761,6 +3184,7 @@ pub fn retry_answer(
     base_revision: u64,
     channel: Channel<AnswerChannelEvent>,
 ) -> Result<(), String> {
+    let sink = AnswerSink::from_channel(channel);
     let (snapshot, task) = {
         let mut store = lock_store(state);
         let session = session_mut(&mut store, session_id, Some(base_revision))?;
@@ -2889,6 +3313,7 @@ pub fn retry_answer(
                 first_code_line_ms: None,
                 total_ms: None,
             },
+            automatic: false,
             context_revision: session.context_revision,
             operation_id,
         };
@@ -2914,14 +3339,11 @@ pub fn retry_answer(
             credential_revision: session.credential_revision,
             max_answer_bytes,
             cancel_rx,
-            channel: channel.clone(),
+            sink: sink.clone(),
         };
         (snapshot, task)
     };
-    if channel
-        .send(AnswerChannelEvent::Accepted { snapshot })
-        .is_err()
-    {
+    if !sink.send(AnswerChannelEvent::Accepted { snapshot }) {
         fail_accepted_attempt(
             state,
             task.session_id,
@@ -2948,6 +3370,10 @@ pub fn begin_note_edit(state: &AppState, session_id: u64) -> Result<(), String> 
         return Err("The session changed before note editing could be paused.".to_string());
     }
     session.automation_held = true;
+    automation::invalidate_pending(
+        session,
+        "Note editing paused automatic dispatch. Review any unsent speech before sending.",
+    );
     Ok(())
 }
 
@@ -3347,6 +3773,10 @@ pub fn set_response_override(
     if mode != ResponseMode::Auto {
         session.automation_held = true;
     }
+    automation::invalidate_pending(
+        session,
+        "Response format changed; pending automatic work was invalidated. Fresh speech is required.",
+    );
     bump_revision(session);
     Ok(snapshot_of(session))
 }
@@ -3380,6 +3810,10 @@ pub fn set_session_language(
         return Ok(snapshot_of(session));
     }
     session.code_language_preference = cleaned;
+    automation::invalidate_pending(
+        session,
+        "Code language preference changed; pending automatic work was invalidated. Fresh speech is required.",
+    );
     bump_revision(session);
     Ok(snapshot_of(session))
 }
@@ -3502,20 +3936,63 @@ pub fn widen_session_scope(
     Ok(snapshot_of(session))
 }
 
-struct PendingAnswerTask {
-    session_id: u64,
-    question_id: String,
-    attempt_id: String,
-    operation_id: u64,
-    provider: AnswerProvider,
-    model: ModelInfo,
-    parts: Vec<String>,
-    prefer_low_latency: bool,
-    gemini_thinking: GeminiThinkingSetting,
-    credential_revision: u64,
-    max_answer_bytes: usize,
-    cancel_rx: watch::Receiver<bool>,
-    channel: Channel<AnswerChannelEvent>,
+#[derive(Clone)]
+pub(crate) enum AnswerSink {
+    Channel(Channel<AnswerChannelEvent>),
+    Events { app: AppHandle },
+}
+
+impl AnswerSink {
+    pub(crate) fn from_channel(channel: Channel<AnswerChannelEvent>) -> Self {
+        Self::Channel(channel)
+    }
+
+    pub(crate) fn events(app: AppHandle) -> Self {
+        Self::Events { app }
+    }
+
+    pub(crate) fn send(&self, event: AnswerChannelEvent) -> bool {
+        match self {
+            Self::Channel(channel) => channel.send(event).is_ok(),
+            Self::Events { app } => app.emit("answer-channel", event).is_ok(),
+        }
+    }
+}
+
+pub(crate) struct DispatchInput {
+    pub text: String,
+    pub speech_draft_id: Option<String>,
+    pub record_as_speech: bool,
+    pub reply_target: Option<ReplyTargetInput>,
+    pub forced_reply_to_ids: Option<Vec<String>>,
+    pub forced_new_topic: bool,
+    pub linked_code: Option<LinkedCodeRef>,
+    pub allow_personal_in_problem_only: bool,
+    pub automatic: bool,
+    pub base_revision: Option<u64>,
+    pub submission_id: Option<String>,
+}
+
+pub(crate) struct PreparedQuestion {
+    pub outcome: SendQuestionOutcome,
+    pub snapshot: Option<SessionSnapshot>,
+    pub task: Option<PendingAnswerTask>,
+}
+
+pub(crate) struct PendingAnswerTask {
+    pub session_id: u64,
+    pub question_id: String,
+    pub attempt_id: String,
+    pub operation_id: u64,
+    pub provider: AnswerProvider,
+    pub model: ModelInfo,
+    pub parts: Vec<String>,
+    pub prefer_low_latency: bool,
+    pub gemini_thinking: GeminiThinkingSetting,
+    pub credential_revision: u64,
+    pub max_answer_bytes: usize,
+    pub cancel_rx: watch::Receiver<bool>,
+    pub sink: AnswerSink,
 }
 
 async fn get_or_create_transport(
@@ -3676,7 +4153,7 @@ fn finalize_attempt(
     operation_id: u64,
     outcome: StreamOutcome,
     send_failed: bool,
-    channel: Channel<AnswerChannelEvent>,
+    sink: AnswerSink,
 ) {
     let status = match outcome.status {
         StreamStatus::Completed => AttemptStatus::Completed,
@@ -3793,10 +4270,11 @@ fn finalize_attempt(
         bump_revision(session);
         snapshot_of(session)
     };
-    let _ = channel.send(AnswerChannelEvent::Done {
+    let _ = sink.send(AnswerChannelEvent::Done {
         session_id,
         snapshot,
     });
+    automation::after_answer_finished(app, session_id);
 }
 
 async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
@@ -3813,7 +4291,7 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
         credential_revision,
         max_answer_bytes,
         cancel_rx,
-        channel,
+        sink,
     } = task;
 
     let operation_started = Instant::now();
@@ -3835,7 +4313,7 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
                 max_answer_bytes,
             };
             let app_for_delta = app.clone();
-            let delta_channel = channel.clone();
+            let delta_sink = sink.clone();
             let delta_question_id = question_id.clone();
             let delta_attempt_id = attempt_id.clone();
             let mut outcome_block = {
@@ -3859,7 +4337,7 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
                         seq,
                         delta: delta.to_string(),
                     };
-                    if delta_channel.send(event).is_err() {
+                    if !delta_sink.send(event) {
                         send_failed = true;
                         return false;
                     }
@@ -3897,6 +4375,6 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
         operation_id,
         outcome,
         send_failed,
-        channel,
+        sink,
     );
 }

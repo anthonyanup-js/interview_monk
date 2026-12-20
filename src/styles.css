@@ -2459,3 +2459,64 @@ button {
   border-color: var(--color-text);
   background-color: var(--color-charcoal);
 }
+
+.automation-status-label {
+  font-size: 12px;
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.automation-status-label.is-paused {
+  color: var(--color-secondary);
+}
+
+.auto-send-switch {
+  border: 1px solid var(--color-divider);
+  border-radius: 4px;
+  background-color: var(--bg-panel-raised);
+  color: var(--color-secondary);
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.auto-send-switch.is-on {
+  border-color: var(--color-text);
+  color: var(--color-text);
+}
+
+.auto-send-switch:disabled {
+  color: var(--color-secondary);
+}
+
+.detector-settings-block {
+  border-top: 1px solid var(--color-divider);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+
+.automation-queued,
+.speech-draft-hold,
+.speech-reference-picker,
+.speech-pending-group {
+  border: 1px solid var(--color-divider);
+  border-radius: 4px;
+  padding: 8px;
+  margin-top: 8px;
+  background-color: var(--bg-panel-raised);
+}
+
+.listening-hold-reason {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--color-secondary);
+}
+
+.speech-reference-list {
+  max-height: 160px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}

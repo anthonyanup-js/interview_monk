@@ -42,6 +42,7 @@ pub struct TurnInfo {
     pub turn_index: u64,
     pub event: TurnEvent,
     pub transcript: String,
+    pub trigger: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +88,7 @@ impl DeepgramFailure {
 pub enum ParsedServerMessage {
     Connected,
     TurnInfo(TurnInfo),
-    Warning,
+    Warning(Option<String>),
     Fatal(DeepgramFailure),
     Ignore,
 }
@@ -213,11 +214,16 @@ pub fn parse_server_message(text: &str) -> ParsedServerMessage {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let trigger = value
+            .get("trigger")
+            .and_then(Value::as_str)
+            .map(|entry| entry.trim().to_ascii_lowercase());
         return ParsedServerMessage::TurnInfo(TurnInfo {
             sequence_id,
             turn_index,
             event,
             transcript,
+            trigger,
         });
     }
     match message_type {
@@ -225,7 +231,14 @@ pub fn parse_server_message(text: &str) -> ParsedServerMessage {
         "Error" | "FatalError" => {
             ParsedServerMessage::Fatal(failure_from_server_error(&value))
         }
-        "Warning" | "ConfigureSuccess" | "ConfigureFailure" => ParsedServerMessage::Warning,
+        "Warning" => {
+            let code = value
+                .get("code")
+                .and_then(Value::as_str)
+                .map(|entry| entry.to_ascii_uppercase());
+            ParsedServerMessage::Warning(code)
+        }
+        "ConfigureSuccess" | "ConfigureFailure" => ParsedServerMessage::Warning(None),
         _ => ParsedServerMessage::Ignore,
     }
 }
@@ -265,7 +278,7 @@ pub async fn connect(
             Message::Text(text) => match parse_server_message(text.as_str()) {
                 ParsedServerMessage::Connected => return Ok(socket),
                 ParsedServerMessage::Fatal(failure) => return Err(failure),
-                ParsedServerMessage::Warning | ParsedServerMessage::Ignore => continue,
+                ParsedServerMessage::Warning(_) | ParsedServerMessage::Ignore => continue,
                 ParsedServerMessage::TurnInfo(_) => return Ok(socket),
             },
             Message::Ping(payload) => {
@@ -284,6 +297,14 @@ pub async fn connect(
 pub fn close_stream_message() -> Message {
     Message::Text(
         serde_json::json!({ "type": "CloseStream" })
+            .to_string()
+            .into(),
+    )
+}
+
+pub fn force_end_turn_message() -> Message {
+    Message::Text(
+        serde_json::json!({ "type": "ForceEndTurn" })
             .to_string()
             .into(),
     )

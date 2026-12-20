@@ -5,13 +5,16 @@ use zeroize::Zeroizing;
 
 use crate::alpha::apply_alpha_action;
 use crate::audio::{self, AudioSourceCatalog};
+use crate::automation;
 use crate::catalog::{self, AnswerProvider, CatalogResponse};
+use crate::detection::{DetectorSettings, HoldKind};
 use crate::documents::{self, DocumentExtraction, DocumentExtractionError};
 use crate::interview::{self, ContextScope, InterviewType, TranscriptionLanguageConfig};
 use crate::listening::{self, ListeningSnapshot};
 use crate::session::{
     self, AnswerChannelEvent, GeminiThinkingSetting, LinkedCodeRef, ReplyTargetInput,
-    ResponseMode, SendQuestionOutcome, SessionReviewDocuments, SessionSnapshot,
+    ResponseMode, SendOptions, SendQuestionOutcome, SendStatus, SessionReviewDocuments,
+    SessionSnapshot,
 };
 use crate::setup::{self, SetupSnapshot, UsernameCheckResponse, UsernameCheckStatus};
 use crate::shortcuts::{self, ShortcutAction, ShortcutInfo};
@@ -354,6 +357,7 @@ pub fn set_interview_settings(
     interview_type: InterviewType,
     context_scope: ContextScope,
     transcription_language: TranscriptionLanguageConfig,
+    detection: DetectorSettings,
 ) -> Result<SetupSnapshot, String> {
     reject_setup_change_during_session(&app)?;
     let state = app.state::<AppState>();
@@ -362,6 +366,7 @@ pub fn set_interview_settings(
         interview_type,
         context_scope,
         transcription_language,
+        detection,
     )
 }
 
@@ -438,9 +443,18 @@ pub fn send_question(
     base_revision: u64,
     allow_personal_in_problem_only: bool,
     speech_draft_id: Option<String>,
+    submission_id: Option<String>,
+    reply_to_question_ids: Option<Vec<String>>,
+    replace_current: Option<bool>,
     channel: Channel<AnswerChannelEvent>,
 ) -> Result<SendQuestionOutcome, String> {
     let state = app.state::<AppState>();
+    let options = SendOptions {
+        reply_to_ids: reply_to_question_ids,
+        record_as_speech: false,
+        replace_current: replace_current.unwrap_or(false),
+        submission_id,
+    };
     session::send_question(
         &app,
         state.inner(),
@@ -451,6 +465,7 @@ pub fn send_question(
         base_revision,
         allow_personal_in_problem_only,
         speech_draft_id,
+        options,
         channel,
     )
 }
@@ -770,6 +785,232 @@ pub fn apply_speech_correction(
         suggestion_id,
         replacement,
         base_revision,
+    )
+}
+
+#[tauri::command]
+pub fn set_session_auto_send(
+    app: AppHandle,
+    session_id: u64,
+    enabled: bool,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    listening::set_session_auto_send(state.inner(), session_id, enabled, base_revision)
+}
+
+#[tauri::command]
+pub fn set_session_detector(
+    app: AppHandle,
+    session_id: u64,
+    settings: DetectorSettings,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    listening::set_session_detector(state.inner(), session_id, settings, base_revision)
+}
+
+#[tauri::command]
+pub async fn send_now(
+    app: AppHandle,
+    session_id: u64,
+    base_revision: u64,
+    channel: Channel<AnswerChannelEvent>,
+) -> Result<SendQuestionOutcome, String> {
+    let (reservation_id, mut rx) = {
+        let state = app.state::<AppState>();
+        let mut store = session::lock_store(state.inner());
+        let session = session::session_mut(&mut store, session_id, Some(base_revision))?;
+        automation::start_manual_reservation(session, base_revision)?
+    };
+    listening::emit_session_listening(&app, session_id);
+    let wait = tokio::select! {
+        biased;
+        result = &mut rx => Some(result),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(1000)) => None,
+    };
+    let outcome = match wait {
+        Some(Ok(outcome)) => outcome,
+        Some(Err(_)) => {
+            return Err("The manual send wait was cancelled before the turn ended.".to_string())
+        }
+        None => {
+            let state = app.state::<AppState>();
+            let mut store = session::lock_store(state.inner());
+            let still_reserved = store
+                .active
+                .as_ref()
+                .filter(|session| session.id == session_id)
+                .and_then(|session| session.listening.automation.manual_reservation.as_ref())
+                .map(|reservation| reservation.id == reservation_id)
+                .unwrap_or(false);
+            if still_reserved {
+                let draft = store.active.as_mut().and_then(|session| {
+                    automation::expire_manual_reservation(
+                        session,
+                        reservation_id,
+                        "The turn did not end within one second. The visible speech was kept as a draft.",
+                    )
+                });
+                drop(store);
+                listening::emit_session_listening(&app, session_id);
+                if draft.is_some() {
+                    return Ok(SendQuestionOutcome {
+                        status: SendStatus::Drafted,
+                        message: Some(
+                            "The turn did not end in time. The visible speech was kept as a review draft."
+                                .to_string(),
+                        ),
+                        prompt: None,
+                    });
+                }
+                return Err(
+                    "The turn did not end within one second. No speech was sent.".to_string(),
+                );
+            }
+            drop(store);
+            rx.await
+                .map_err(|_| "The manual send wait was cancelled before the turn ended.".to_string())?
+        }
+    };
+    let state = app.state::<AppState>();
+    match outcome {
+        automation::ManualForceOutcome::Final(text) => {
+            if text.trim().is_empty() {
+                return Err("The turn ended without visible speech.".to_string());
+            }
+            session::send_question_from_send_now(
+                &app,
+                state.inner(),
+                session_id,
+                text,
+                base_revision,
+                channel,
+            )
+        }
+        automation::ManualForceOutcome::Failed {
+            reason,
+            connection_generation,
+            turn_index,
+        } => {
+            let (drafted, emit) = {
+                let mut store = session::lock_store(state.inner());
+                let Some(session) = store.active.as_mut() else {
+                    return Err(reason);
+                };
+                if session.id != session_id {
+                    return Err(reason);
+                }
+                let text = session
+                    .listening
+                    .live_turn
+                    .as_ref()
+                    .filter(|live| {
+                        live.connection_generation == connection_generation
+                            && live.turn_index == turn_index
+                    })
+                    .map(|live| live.transcript.trim().to_string())
+                    .filter(|text| !text.is_empty());
+                session
+                    .listening
+                    .committed_turns
+                    .insert((connection_generation, turn_index));
+                if session
+                    .listening
+                    .live_turn
+                    .as_ref()
+                    .map(|live| {
+                        live.connection_generation == connection_generation
+                            && live.turn_index == turn_index
+                    })
+                    .unwrap_or(false)
+                {
+                    session.listening.live_turn = None;
+                }
+                let drafted = if let Some(text) = text {
+                    let draft = listening::add_draft_full(
+                        session,
+                        text.as_str(),
+                        listening::SpeechDraftOrigin::Stopped,
+                        true,
+                        false,
+                        true,
+                        Some(reason.clone()),
+                        Some(HoldKind::Manual),
+                        Vec::new(),
+                        None,
+                        None,
+                        None,
+                    );
+                    if draft.is_some() {
+                        session::bump_revision(session);
+                        session.listening.touch();
+                    }
+                    draft.is_some()
+                } else {
+                    false
+                };
+                (drafted, true)
+            };
+            if emit {
+                listening::emit_session_listening(&app, session_id);
+            }
+            if drafted {
+                Ok(SendQuestionOutcome {
+                    status: SendStatus::Drafted,
+                    message: Some(format!("{reason} The speech was kept as a review draft.")),
+                    prompt: None,
+                })
+            } else {
+                Err(reason)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn send_queued_automatic(
+    app: AppHandle,
+    session_id: u64,
+    base_revision: u64,
+    channel: Channel<AnswerChannelEvent>,
+) -> Result<SendQuestionOutcome, String> {
+    let state = app.state::<AppState>();
+    session::send_queued_automatic(
+        &app,
+        state.inner(),
+        session_id,
+        base_revision,
+        channel,
+    )
+}
+
+#[tauri::command]
+pub fn clear_queued_automatic(
+    app: AppHandle,
+    session_id: u64,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::clear_queued_automatic(state.inner(), session_id, base_revision)
+}
+
+#[tauri::command]
+pub fn merge_and_regenerate(
+    app: AppHandle,
+    session_id: u64,
+    draft_id: String,
+    base_revision: u64,
+    channel: Channel<AnswerChannelEvent>,
+) -> Result<SendQuestionOutcome, String> {
+    let state = app.state::<AppState>();
+    session::merge_and_regenerate(
+        &app,
+        state.inner(),
+        session_id,
+        draft_id,
+        base_revision,
+        channel,
     )
 }
 

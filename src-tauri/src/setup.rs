@@ -4,6 +4,7 @@ use std::sync::MutexGuard;
 use serde::Serialize;
 
 use crate::catalog::{AnswerProvider, ModelInfo};
+use crate::detection::DetectorSettings;
 use crate::interview::{
     self, ContextScope, InterviewSnapshot, InterviewState, InterviewType,
     PreparedReviewedDocuments, TranscriptionLanguageConfig,
@@ -476,6 +477,7 @@ pub fn set_interview_settings(
     interview_type: InterviewType,
     context_scope: ContextScope,
     transcription_language: TranscriptionLanguageConfig,
+    detection: DetectorSettings,
 ) -> Result<SetupSnapshot, String> {
     let mut setup = state
         .setup
@@ -484,9 +486,14 @@ pub fn set_interview_settings(
     if setup.profile.is_none() {
         return Err("Select a profile first.".to_string());
     }
+    if detection.mode.requires_google() && detection.google_opt_in && !setup.keys.gemini {
+        return Err(
+            "Save a Gemini key before opting in to Google Decisions.".to_string(),
+        );
+    }
     setup
         .interview
-        .set_settings(interview_type, context_scope, transcription_language)?;
+        .set_settings(interview_type, context_scope, transcription_language, detection)?;
     Ok(snapshot_of(&setup))
 }
 

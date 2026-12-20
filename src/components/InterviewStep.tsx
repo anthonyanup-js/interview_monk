@@ -1,5 +1,8 @@
+import type { ReactNode } from "react";
 import type {
   ContextScope,
+  DetectorMode,
+  DetectorSettings,
   InterviewType,
   TranscriptionLanguageConfig,
   TranscriptionModel,
@@ -9,15 +12,20 @@ interface InterviewStepProps {
   interviewType: InterviewType;
   contextScope: ContextScope;
   transcription: TranscriptionLanguageConfig;
+  detection: DetectorSettings;
   savedInterviewType: InterviewType | null;
   savedContextScope: ContextScope | null;
   savedTranscription: TranscriptionLanguageConfig | null;
+  savedDetection: DetectorSettings | null;
+  hasGeminiKey: boolean;
+  detectionKeyField: ReactNode;
   hasPinnedDocuments: boolean;
   busy: boolean;
   error: string | null;
   onInterviewTypeChange: (value: InterviewType) => void;
   onContextScopeChange: (value: ContextScope) => void;
   onTranscriptionChange: (value: TranscriptionLanguageConfig) => void;
+  onDetectionChange: (value: DetectorSettings) => void;
   onBack: () => void;
   onContinue: () => void;
 }
@@ -135,19 +143,35 @@ function transcriptionLabel(config: TranscriptionLanguageConfig): string {
   return `Multilingual (${names.join(", ")})`;
 }
 
+function detectorModeLabel(mode: DetectorMode): string {
+  switch (mode) {
+    case "hybrid":
+      return "Hybrid";
+    case "google_decisions":
+      return "Google Decisions";
+    default:
+      return "Local only";
+  }
+}
+
 export function InterviewStep({
   interviewType,
   contextScope,
   transcription,
+  detection,
   savedInterviewType,
   savedContextScope,
   savedTranscription,
+  savedDetection,
+  hasGeminiKey,
+  detectionKeyField,
   hasPinnedDocuments,
   busy,
   error,
   onInterviewTypeChange,
   onContextScopeChange,
   onTranscriptionChange,
+  onDetectionChange,
   onBack,
   onContinue,
 }: InterviewStepProps) {
@@ -344,13 +368,157 @@ export function InterviewStep({
         </p>
       ) : null}
 
+      <div className="form-section">
+        <span className="field-label" id="detection-mode-label">
+          Speech detection and Auto-send
+        </span>
+        <div
+          className="provider-options"
+          role="radiogroup"
+          aria-labelledby="detection-mode-label"
+        >
+          {(
+            [
+              {
+                value: "local_only",
+                name: "Local only",
+                description:
+                  "Deterministic local rules approve only clear, self-contained speech. Ambiguous or incomplete speech stays in manual review. No Google Decisions requests are made.",
+              },
+              {
+                value: "hybrid",
+                name: "Hybrid",
+                description:
+                  "Fast local rules approve a narrow set of simple concept questions. Other complete requests use one Google Decisions request with compact local context; unavailable evidence holds the draft for review.",
+              },
+              {
+                value: "google_decisions",
+                name: "Google Decisions",
+                description:
+                  "Every final speech group is evaluated by Gemini Decisions with eligible history within its budget. Requires explicit opt-in and a saved Gemini key.",
+              },
+            ] as const
+          ).map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              role="radio"
+              aria-checked={detection.mode === option.value}
+              className={`provider-option${detection.mode === option.value ? " is-selected" : ""}`}
+              disabled={busy}
+              onClick={() => {
+                onDetectionChange({
+                  ...detection,
+                  mode: option.value,
+                  googleOptIn: option.value === "local_only" ? false : detection.googleOptIn,
+                  shortPause:
+                    option.value === "google_decisions" ? false : detection.shortPause,
+                });
+              }}
+            >
+              <span className="provider-name">{option.name}</span>
+              <span className="provider-description">{option.description}</span>
+            </button>
+          ))}
+        </div>
+        {detection.mode !== "local_only" ? (
+          <>
+            <div className="data-flow-note">
+              <strong>Google Decisions data flow:</strong> With Auto-send on and active listening,
+              Google Decisions receives eligible chat text, saved I said… notes, completed
+              suggestions, pending speech and the latest speech. That can include earlier
+              OpenRouter replies and personal details repeated in chat. Original résumé/JD
+              documents, project indexes, keys, raw audio and images are not sent. Refusing or
+              failing this route holds speech for manual review; it never falls back to local
+              approval.
+            </div>
+            <label className="review-check">
+              <input
+                type="checkbox"
+                checked={detection.googleOptIn}
+                disabled={busy}
+                onChange={(event) =>
+                  onDetectionChange({
+                    ...detection,
+                    googleOptIn: event.currentTarget.checked,
+                  })
+                }
+              />
+              I explicitly opt in to sending eligible chat text to Google Decisions for this
+              session
+            </label>
+          </>
+        ) : null}
+        <label className="field-label" htmlFor="detector-model">
+          Gemini Decision model (independent of the answer model)
+          <input
+            id="detector-model"
+            className="text-input"
+            type="text"
+            list="detector-model-options"
+            value={detection.model}
+            disabled={busy}
+            maxLength={80}
+            onChange={(event) =>
+              onDetectionChange({ ...detection, model: event.currentTarget.value })
+            }
+          />
+          <datalist id="detector-model-options">
+            <option value="gemini-decision-1" />
+            <option value="gemini-decision-2" />
+          </datalist>
+        </label>
+        <label className="review-check">
+          <input
+            type="checkbox"
+            checked={detection.shortPause && detection.mode !== "google_decisions"}
+            disabled={busy || detection.mode === "google_decisions"}
+            onChange={(event) =>
+              onDetectionChange({
+                ...detection,
+                shortPause: event.currentTarget.checked,
+              })
+            }
+          />
+          Short pause for simple questions (40 ms fast-rule guard in Local only or Hybrid;
+          standard 180 ms otherwise)
+        </label>
+        <p className="setup-note">
+          Standard pause allowance is 180 ms. The short guard applies only to a fast-rule match on
+          a natural final following an identical eager snapshot with no resumption. A speaker may
+          add constraints after pausing. Initial thresholds are 0.85 for intent, completion and
+          reference confidence on gemini-decision-1. Speech paused for review needs manual Send or
+          Edit.
+        </p>
+        {detection.mode !== "local_only" && !hasGeminiKey ? (
+          <p className="setup-warning" role="note">
+            No Gemini key is saved. Add one below before continuing to opt in to Google Decisions.
+          </p>
+        ) : null}
+        {detectionKeyField}
+        {savedDetection &&
+        (savedDetection.mode !== detection.mode ||
+          savedDetection.model !== detection.model ||
+          savedDetection.googleOptIn !== detection.googleOptIn ||
+          savedDetection.shortPause !== detection.shortPause) ? (
+          <p className="setup-warning" role="status">
+            Detection changes from {detectorModeLabel(savedDetection.mode)} to{" "}
+            {detectorModeLabel(detection.mode)}. In the session, changing detector mode or settings
+            invalidates old automatic work and requires fresh speech; it never releases held
+            drafts.
+          </p>
+        ) : null}
+      </div>
+
       <div className="data-flow-note">
         <strong>Problem only:</strong> the reviewed résumé and job description stay in RAM for this
         session but are omitted from answer requests. Another speaker or the user could still
         include personal details in a task. For a personal question in this mode, it is held with
         an option to switch scope explicitly or stay in practice mode. Changes cancel queued sends
         and require review before any wider disclosure. Spoken text never changes scope. Speech
-        detection has its own separate history policy in later phases.
+        detection uses its own separate history and consent policy: Google Decisions receives
+        only eligible chat records listed in its notice, never the original résumé/JD documents
+        or project indexes, and spoken words never operate the app or grant permissions.
       </div>
 
       {scopeChanged ? (

@@ -1,11 +1,14 @@
 mod alpha;
 mod answer;
 mod audio;
+mod automation;
 mod capture;
 mod catalog;
 mod commands;
 mod context;
+mod decisions;
 mod deepgram;
+mod detection;
 mod documents;
 mod glossary;
 mod interview;
@@ -196,6 +199,12 @@ pub fn run() {
             commands::edit_speech_draft,
             commands::clear_speech_draft,
             commands::apply_speech_correction,
+            commands::set_session_auto_send,
+            commands::set_session_detector,
+            commands::send_now,
+            commands::send_queued_automatic,
+            commands::clear_queued_automatic,
+            commands::merge_and_regenerate,
             commands::quit_app
         ])
         .on_window_event(|window, event| {
