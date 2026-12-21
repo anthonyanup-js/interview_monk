@@ -486,9 +486,13 @@ pub fn set_interview_settings(
     if setup.profile.is_none() {
         return Err("Select a profile first.".to_string());
     }
-    if detection.mode.requires_google() && detection.google_opt_in && !setup.keys.gemini {
+    if detection.mode.requires_google()
+        && detection.google_opt_in
+        && setup.selected_provider == Some(AnswerProvider::Gemini)
+        && !setup.keys.gemini
+    {
         return Err(
-            "Save a Gemini key before opting in to Google Decisions.".to_string(),
+            "Save a Gemini key before using Gemini Decisions.".to_string(),
         );
     }
     setup

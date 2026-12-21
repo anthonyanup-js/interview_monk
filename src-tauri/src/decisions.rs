@@ -4,7 +4,10 @@ use serde_json::Value;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-const DECISIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
+use crate::catalog::AnswerProvider;
+
+const GEMINI_DECISIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
+const OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/v1/decisions";
 const DECISION_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +63,18 @@ fn classify_status(status: u16) -> DecisionErrorKind {
 
 fn classify_error_body(value: &Value) -> Option<DecisionErrorKind> {
     let error = value.get("error")?;
+    if let Some(code) = error.get("code").and_then(Value::as_u64) {
+        if let Some(kind) = match code {
+            401 | 403 => Some(DecisionErrorKind::BadCredentials),
+            402 => Some(DecisionErrorKind::PaymentRequired),
+            408 | 504 => Some(DecisionErrorKind::Timeout),
+            429 => Some(DecisionErrorKind::RateLimited),
+            500..=599 => Some(DecisionErrorKind::ProviderUnavailable),
+            _ => None,
+        } {
+            return Some(kind);
+        }
+    }
     let status = error
         .get("status")
         .and_then(Value::as_str)
@@ -97,6 +112,7 @@ fn classify_error_body(value: &Value) -> Option<DecisionErrorKind> {
 }
 
 pub async fn request_decision(
+    provider: AnswerProvider,
     body: &Value,
     api_key: &Zeroizing<String>,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -108,9 +124,15 @@ pub async fn request_decision(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| DecisionRequestError::new(DecisionErrorKind::Network))?;
-    let send_future = client
-        .post(DECISIONS_URL)
-        .header("x-goog-api-key", api_key.as_str())
+    let request = match provider {
+        AnswerProvider::OpenRouter => client
+            .post(OPENROUTER_DECISIONS_URL)
+            .bearer_auth(api_key.as_str()),
+        AnswerProvider::Gemini => client
+            .post(GEMINI_DECISIONS_URL)
+            .header("x-goog-api-key", api_key.as_str()),
+    };
+    let send_future = request
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .timeout(DECISION_REQUEST_TIMEOUT)
         .json(body)

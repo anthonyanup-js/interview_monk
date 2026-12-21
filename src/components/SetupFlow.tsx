@@ -9,15 +9,12 @@ import { ModelsStep } from "./ModelsStep";
 import { Welcome } from "./Welcome";
 import type {
   AnswerProvider,
-  ContextScope,
   CredentialService,
-  DetectorSettings,
   DocumentExtraction,
   DocumentExtractionError,
   InterviewType,
   SessionSnapshot,
   SetupSnapshot,
-  TranscriptionLanguageConfig,
   UsernameCheckResponse,
 } from "../types";
 
@@ -129,14 +126,10 @@ function interviewTypeLabel(type: InterviewType): string {
     case "technical":
       return "Technical";
     case "hr_behavioral":
-      return "HR/Behavioral";
+      return "HR";
     default:
       return "Custom";
   }
-}
-
-function scopeLabel(scope: ContextScope): string {
-  return scope === "problem_only" ? "Problem only" : "Interview context";
 }
 
 interface PendingNewProfile {
@@ -197,16 +190,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
   const [deepgramActionError, setDeepgramActionError] = useState<string | null>(null);
   const [providerActionError, setProviderActionError] = useState<string | null>(null);
 
-  const [interviewType, setInterviewType] = useState<InterviewType>("coding");
-  const [contextScope, setContextScope] = useState<ContextScope>("interview_context");
-  const [transcriptionLanguage, setTranscriptionLanguage] =
-    useState<TranscriptionLanguageConfig>({ model: "english", hints: [] });
-  const [detection, setDetection] = useState<DetectorSettings>({
-    mode: "local_only",
-    model: "gemini-decision-1",
-    googleOptIn: false,
-    shortPause: false,
-  });
+  const [interviewType, setInterviewType] = useState<InterviewType>("technical");
   const [resumeText, setResumeText] = useState("");
   const [jobDescriptionText, setJobDescriptionText] = useState("");
   const [resumeSourceLabel, setResumeSourceLabel] = useState<string | null>(null);
@@ -236,7 +220,6 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
   const confirmContinueRef = useRef<HTMLButtonElement>(null);
   const deepgramRef = useRef<CredentialFieldHandle>(null);
   const providerRef = useRef<CredentialFieldHandle>(null);
-  const detectionGeminiRef = useRef<CredentialFieldHandle>(null);
   const readyHeadingRef = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
@@ -264,15 +247,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
   };
 
   const resetInterviewDrafts = () => {
-    setInterviewType("coding");
-    setContextScope("interview_context");
-    setTranscriptionLanguage({ model: "english", hints: [] });
-    setDetection({
-      mode: "local_only",
-      model: "gemini-decision-1",
-      googleOptIn: false,
-      shortPause: false,
-    });
+    setInterviewType("technical");
     setResumeText("");
     setJobDescriptionText("");
     setResumeSourceLabel(null);
@@ -329,18 +304,6 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
   useEffect(() => {
     if (step === "interview" && snapshot) {
       setInterviewType(snapshot.interview.interviewType);
-      setContextScope(snapshot.interview.contextScope);
-      setTranscriptionLanguage(
-        snapshot.interview.transcription ?? { model: "english", hints: [] },
-      );
-      setDetection(
-        snapshot.interview.detection ?? {
-          mode: "local_only",
-          model: "gemini-decision-1",
-          googleOptIn: false,
-          shortPause: false,
-        },
-      );
     }
   }, [step, snapshot?.setupGeneration]);
 
@@ -795,48 +758,21 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
       setInterviewActionError("Select a profile first.");
       return;
     }
-    if (detection.mode !== "local_only" && detection.googleOptIn) {
-      const keyField = detectionGeminiRef.current;
-      if (keyField) {
-        const flushed = await keyField.flush();
-        if (!flushed) {
-          setInterviewActionError(
-            "Save or clear the Gemini key field before continuing.",
-          );
-          return;
-        }
-      }
-    }
-    const latestSnapshot = snapshotRef.current;
-    if (!latestSnapshot?.profile) {
-      setInterviewActionError("Select a profile first.");
-      return;
-    }
-    if (detection.mode !== "local_only" && detection.googleOptIn && !latestSnapshot.keys.gemini) {
-      setInterviewActionError(
-        "Save a Gemini key before opting in to Google Decisions.",
-      );
-      return;
-    }
-    if (detection.mode !== "local_only" && !detection.googleOptIn) {
-      setInterviewActionError(
-        "Explicitly opt in to Google Decisions before selecting Hybrid or Google Decisions.",
-      );
-      return;
-    }
-    const generation = latestSnapshot.setupGeneration;
-    const previousScope = latestSnapshot.interview.contextScope;
-    const widening =
-      previousScope === "problem_only" && contextScope === "interview_context";
+    const generation = current.setupGeneration;
     setInterviewActionError(null);
     setActionBusy(true);
     let next: SetupSnapshot | null = null;
     try {
       next = await invoke<SetupSnapshot>("set_interview_settings", {
         interviewType,
-        contextScope,
-        transcriptionLanguage,
-        detection,
+        contextScope: "interview_context",
+        transcriptionLanguage: { model: "english", hints: [] },
+        detection: {
+          mode: "local_only",
+          model: "gemini-decision-2",
+          googleOptIn: false,
+          shortPause: false,
+        },
       });
       if (!mountedRef.current) {
         return;
@@ -862,12 +798,6 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
       next.interview.resume && next.interview.jobDescription,
     );
     if (!hasPinnedDocuments) {
-      navigate("documents");
-      return;
-    }
-    if (widening) {
-      setResumeReviewed(false);
-      setJdReviewed(false);
       navigate("documents");
       return;
     }
@@ -1047,19 +977,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
     setAnswerEditing(false);
     setDeepgramEditing(false);
     const current = snapshotRef.current;
-    setInterviewType(current?.interview.interviewType ?? "coding");
-    setContextScope(current?.interview.contextScope ?? "interview_context");
-    setTranscriptionLanguage(
-      current?.interview.transcription ?? { model: "english", hints: [] },
-    );
-    setDetection(
-      current?.interview.detection ?? {
-        mode: "local_only",
-        model: "gemini-decision-1",
-        googleOptIn: false,
-        shortPause: false,
-      },
-    );
+    setInterviewType(current?.interview.interviewType ?? "technical");
     setHistory([...history, "ready"]);
     setStep("interview");
   };
@@ -1131,39 +1049,15 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
     const model = ready.selectedModel;
     const interview = ready.interview;
     const fit = interview.fit;
-    const fitNeedsAction =
-      interview.contextScope === "interview_context" &&
-      (fit.status === "too_large" || fit.status === "unknown");
+    const fitNeedsAction = fit.status === "too_large" || fit.status === "unknown";
     const providerName = provider ? providerLabel(provider) : "No answer provider";
     const indexSummary = interview.resumeIndex;
-    const detection = interview.detection ?? {
-      mode: "local_only" as const,
-      model: "gemini-decision-1",
-      googleOptIn: false,
-      shortPause: false,
-    };
-    const detectionLabel =
-      detection.mode === "local_only"
-        ? "Local only"
-        : detection.mode === "hybrid"
-          ? `Hybrid (${detection.model}, explicit Google Decisions opt-in${
-              detection.shortPause ? ", short pause for simple questions" : ""
-            })`
-          : `Google Decisions (${detection.model}, explicit opt-in)`;
-    const googleDecisionsFlow =
-      detection.mode === "local_only"
-        ? "Local only detection makes no Google Decisions requests."
-        : " While listening is active with Auto-send on, Google Decisions receives eligible chat text, saved I said… notes, completed suggestions, pending speech and the latest speech (which can include earlier OpenRouter replies and personal details repeated in chat); it never receives original résumé/JD documents, project indexes, keys, raw audio or image data.";
     const destinations = provider
       ? `${providerName}${
           provider === "openrouter"
             ? " (which can forward requests to the selected model provider)"
             : ""
-        } receives each approved answer request: ${
-          interview.contextScope === "interview_context"
-            ? "interview type, answer settings, current question, scoped history, reviewed résumé and job description text, corrections, and notes."
-            : "Problem only sends the active problem, its explicitly related material, coding preferences, and trusted instructions; it omits the reviewed résumé, job description, their indexes, personal facts, and notes. Another speaker or the user could still include personal details in a task."
-        } Model-list requests and key authorization go to ${providerName} during selection or explicit refresh.${googleDecisionsFlow} Deepgram receives audio from the selected call app or output device, plus the chosen language settings, only while listening is active; the reviewed résumé, job description, and local glossary are not sent to Deepgram.`
+        } receives each answer request: interview type, answer settings, current question, scoped history, résumé and job description summaries, relevant source excerpts, corrections, and notes. Model-list requests and key authorization go to ${providerName} during selection or explicit refresh. Finalized speech is sent to the selected answer model. Deepgram receives English audio from the selected microphone or speaker only while listening is active.`
       : "Choose an answer provider to see the answer-request destination.";
 
     return (
@@ -1211,45 +1105,40 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
           </div>
           <div className="ready-row">
             <dt>Language</dt>
-            <dd>{interview.language}</dd>
+            <dd>English</dd>
           </div>
           <div className="ready-row">
-            <dt>Context scope</dt>
-            <dd>{scopeLabel(interview.contextScope)}</dd>
-          </div>
-          <div className="ready-row">
-            <dt>Speech detection</dt>
-            <dd>
-              {detectionLabel}
-              {detection.mode !== "local_only" && !ready.keys.gemini
-                ? " · no Gemini key saved; Google routes will hold speech for manual review"
-                : ""}
-            </dd>
+            <dt>Listening</dt>
+            <dd>English transcription · Automatic answers for finalized speech</dd>
           </div>
           <div className="ready-row">
             <dt>Résumé</dt>
             <dd>
               {interview.resume
-                ? `${formatCount(interview.resume.charCount)} characters pinned · ~${formatCount(
-                    interview.resume.tokenEstimate,
-                  )} tokens${
+                ? `${formatCount(interview.resume.charCount)} source characters pinned${
                     indexSummary
                       ? ` · indexed ${formatCount(indexSummary.paragraphCount)} paragraphs`
                       : ""
                   }`
                 : "Not reviewed"}
+              {interview.resume ? (
+                <details><summary>View résumé summary</summary>
+                  <p className="document-summary-preview">{interview.resume.summaryText}</p>
+                </details>
+              ) : null}
             </dd>
           </div>
           <div className="ready-row">
             <dt>Job description</dt>
             <dd>
               {interview.jobDescription
-                ? `${formatCount(
-                    interview.jobDescription.charCount,
-                  )} characters pinned · ~${formatCount(
-                    interview.jobDescription.tokenEstimate,
-                  )} tokens`
+                ? `${formatCount(interview.jobDescription.charCount)} source characters pinned`
                 : "Not reviewed"}
+              {interview.jobDescription ? (
+                <details><summary>View job description summary</summary>
+                  <p className="document-summary-preview">{interview.jobDescription.summaryText}</p>
+                </details>
+              ) : null}
             </dd>
           </div>
           <div className="ready-row">
@@ -1597,45 +1486,11 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
           <p className="setup-profile-bar">Profile: {snapshot.profile.displayName}</p>
           <InterviewStep
             interviewType={interviewType}
-            contextScope={contextScope}
-            transcription={transcriptionLanguage}
-            detection={detection}
             savedInterviewType={snapshot.interview.interviewType}
-            savedContextScope={snapshot.interview.contextScope}
-            savedTranscription={snapshot.interview.transcription}
-            savedDetection={snapshot.interview.detection ?? null}
-            hasGeminiKey={snapshot.keys.gemini}
-            detectionKeyField={
-              <CredentialField
-                key={`detector-gemini-${snapshot.profile.profileKey}-${snapshot.setupGeneration}`}
-                ref={detectionGeminiRef}
-                label="Gemini API key for Google Decisions"
-                saved={snapshot.keys.gemini}
-                onSave={(secret) => handleSaveCredential("gemini", secret)}
-                onRemove={() => handleRemoveCredential("gemini")}
-                onReveal={() => handleRevealCredential("gemini")}
-                onBusyChange={setFieldBusy}
-              />
-            }
-            hasPinnedDocuments={Boolean(
-              snapshot.interview.resume && snapshot.interview.jobDescription,
-            )}
             busy={fieldBusy || actionBusy}
             error={interviewActionError}
             onInterviewTypeChange={(value) => {
               setInterviewType(value);
-              setInterviewActionError(null);
-            }}
-            onContextScopeChange={(value) => {
-              setContextScope(value);
-              setInterviewActionError(null);
-            }}
-            onTranscriptionChange={(value) => {
-              setTranscriptionLanguage(value);
-              setInterviewActionError(null);
-            }}
-            onDetectionChange={(value) => {
-              setDetection(value);
               setInterviewActionError(null);
             }}
             onBack={handleInterviewBack}

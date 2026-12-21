@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,10 +12,11 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::answer::{
-    self, AnswerErrorCode, AnswerPlan, AnswerTransport, StreamOutcome, StreamStatus,
+    self, AnswerErrorCode, AnswerImage, AnswerPlan, AnswerTimeline, AnswerTransport, StreamOutcome,
+    StreamStatus,
 };
 use crate::automation;
-use crate::catalog::{AnswerProvider, ModelInfo};
+use crate::catalog::{AnswerProvider, ModelInfo, VisionCapability};
 use crate::context::{
     self, BuiltContext, ContextError, ContextSource, DispatchQuestion, TRUSTED_ANSWER_INSTRUCTIONS,
 };
@@ -24,6 +26,11 @@ use crate::interview::{
     ContextScope, InterviewType, ProjectDetail, ProjectSummary, TranscriptionLanguageConfig,
 };
 use crate::listening::{self, ListeningSnapshot, ListeningState};
+use crate::metrics::{
+    self, DispatchTimingInput, MetricsState, ProviderUsage, SampleContext, SampleInput,
+    SampleTiming, SessionUsageSnapshot, TimingSnapshot,
+};
+use crate::screenshot::{self, ScreenCaptureErrorKind, ScreenSourceKind};
 use crate::setup;
 use crate::state::AppState;
 use crate::vault;
@@ -188,6 +195,36 @@ pub struct AttemptTiming {
     pub first_visible_text_ms: Option<u64>,
     pub first_code_line_ms: Option<u64>,
     pub total_ms: Option<u64>,
+    pub approved_at_session_ms: Option<u64>,
+    pub context_ready_at_session_ms: Option<u64>,
+    pub dispatch_at_session_ms: Option<u64>,
+    pub first_visible_received_at_session_ms: Option<u64>,
+    pub first_code_line_received_at_session_ms: Option<u64>,
+    pub first_closed_code_block_at_session_ms: Option<u64>,
+    pub first_ui_render_at_session_ms: Option<u64>,
+    pub ui_render_uncertainty_ms: Option<u64>,
+    pub terminal_at_session_ms: Option<u64>,
+    pub final_transcript_at_session_ms: Option<u64>,
+    pub estimated_last_word_end_session_ms: Option<u64>,
+    pub decision_start_at_session_ms: Option<u64>,
+    pub decision_ready_at_session_ms: Option<u64>,
+    pub guard_end_at_session_ms: Option<u64>,
+    pub guard_ms: Option<u64>,
+    pub queue_enter_at_session_ms: Option<u64>,
+    pub queue_exit_at_session_ms: Option<u64>,
+    pub first_useful_text_received_at_session_ms: Option<u64>,
+    pub first_useful_kind: Option<String>,
+    pub compact_context: bool,
+    pub estimated_input_tokens: u64,
+    pub image_estimated_tokens: Option<u64>,
+    pub decision_requests: u32,
+    pub provisional_reused: bool,
+    pub route: Option<String>,
+    pub connection_reused: Option<bool>,
+    pub unfinished_code_block: bool,
+    pub input_type: Option<String>,
+    pub queued: bool,
+    pub scope_at_dispatch: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -213,11 +250,20 @@ pub struct AnswerAttempt {
     pub gemini_thinking: GeminiThinkingSetting,
     pub sources: Vec<ContextSource>,
     pub timing: AttemptTiming,
+    pub usage: Option<ProviderUsage>,
     pub automatic: bool,
     #[serde(skip)]
     pub context_revision: u64,
     #[serde(skip)]
     pub operation_id: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotMarker {
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -236,6 +282,8 @@ pub struct QuestionRecord {
     pub attempts: Vec<AnswerAttempt>,
     pub local_notice: Option<LocalNoticeKind>,
     pub withdrawn: bool,
+    pub screenshot: Option<ScreenshotMarker>,
+    pub missed_by_user: bool,
 }
 
 impl QuestionRecord {
@@ -323,6 +371,18 @@ pub struct CachedTransport {
     pub transport: Arc<AnswerTransport>,
 }
 
+pub struct PendingScreenshot {
+    pub revision: u64,
+    pub source_id: String,
+    pub source_name: String,
+    pub source_kind: ScreenSourceKind,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+    pub preparation_ms: u64,
+}
+
 pub struct Session {
     pub id: u64,
     pub setup_generation: u64,
@@ -342,6 +402,8 @@ pub struct Session {
     pub listening: ListeningState,
     pub resume_text: Option<String>,
     pub jd_text: Option<String>,
+    pub resume_summary: Option<String>,
+    pub jd_summary: Option<String>,
     pub resume_index: Option<crate::interview::ResumeIndex>,
     pub selected_project_id: Option<String>,
     pub project_tech_choices: HashMap<String, String>,
@@ -371,6 +433,11 @@ pub struct Session {
     pub transports: HashMap<AnswerProvider, CachedTransport>,
     pub grounding_conflict_ack: Option<String>,
     pub automation_held: bool,
+    pub metrics: MetricsState,
+    pub screenshot: Option<PendingScreenshot>,
+    pub screenshot_revision: u64,
+    pub screenshot_capture_open: bool,
+    pub screenshot_capture_cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Default)]
@@ -495,6 +562,44 @@ impl SendQuestionOutcome {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ScreenshotPreviewInfo {
+    pub revision: u64,
+    pub source_name: String,
+    pub source_kind: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: usize,
+    pub estimated_image_tokens: u64,
+    pub preparation_ms: u64,
+    pub vision_capability: String,
+    pub compatible: bool,
+    pub compatibility_message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotBeginResponse {
+    pub revision: u64,
+    pub snapshot: SessionSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotCaptureResponse {
+    pub revision: u64,
+    pub snapshot: SessionSnapshot,
+    pub preview_data_url: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionClockSync {
+    pub session_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionSnapshot {
     pub session_id: u64,
     pub revision: u64,
@@ -523,6 +628,9 @@ pub struct SessionSnapshot {
     pub memory: MemoryUsage,
     pub automation_held: bool,
     pub listening: ListeningSnapshot,
+    pub screenshot: Option<ScreenshotPreviewInfo>,
+    pub usage: SessionUsageSnapshot,
+    pub timing: TimingSnapshot,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -625,10 +733,6 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn elapsed_session_ms(session: &Session) -> u64 {
-    session.started_at.elapsed().as_millis() as u64
-}
-
 fn preview_text(text: &str, max_chars: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= max_chars {
@@ -706,6 +810,12 @@ pub fn compute_memory_usage(session: &Session) -> MemoryUsage {
     if let Some(jd) = &session.jd_text {
         used = used.saturating_add(jd.len());
     }
+    if let Some(summary) = &session.resume_summary {
+        used = used.saturating_add(summary.len());
+    }
+    if let Some(summary) = &session.jd_summary {
+        used = used.saturating_add(summary.len());
+    }
     for question in &session.questions {
         used = used.saturating_add(question.text.len());
         if let Some(snippet) = &question.linked_snippet {
@@ -757,6 +867,10 @@ pub fn compute_memory_usage(session: &Session) -> MemoryUsage {
     }
     used = used.saturating_add(session.listening.memory_bytes());
     used = used.saturating_add(session.glossary.suggestion_bytes());
+    if let Some(screenshot) = &session.screenshot {
+        used = used.saturating_add(screenshot.bytes.len());
+        used = used.saturating_add(screenshot.source_name.len());
+    }
     MemoryUsage {
         used_bytes: used,
         warn_bytes: SESSION_MEMORY_WARN_BYTES,
@@ -764,6 +878,46 @@ pub fn compute_memory_usage(session: &Session) -> MemoryUsage {
         warning: used >= SESSION_MEMORY_WARN_BYTES,
         exceeded: used >= SESSION_MEMORY_LIMIT_BYTES,
     }
+}
+
+fn screenshot_preview_info(session: &Session) -> Option<ScreenshotPreviewInfo> {
+    let pending = session.screenshot.as_ref()?;
+    let (vision_capability, compatibility, compatibility_message) = match session.model.vision {
+        VisionCapability::Supported => ("supported", true, None),
+        VisionCapability::Unsupported => (
+            "unsupported",
+            false,
+            Some(
+                "The selected model does not support image input. Choose a compatible model or remove the screenshot before sending."
+                    .to_string(),
+            ),
+        ),
+        VisionCapability::Unknown => (
+            "unknown",
+            true,
+            Some(
+                "The catalog does not list image support for this model. If the provider rejects it, choose another compatible model."
+                    .to_string(),
+            ),
+        ),
+    };
+    Some(ScreenshotPreviewInfo {
+        revision: pending.revision,
+        source_name: pending.source_name.clone(),
+        source_kind: match pending.source_kind {
+            ScreenSourceKind::Display => "display".to_string(),
+            ScreenSourceKind::Window => "window".to_string(),
+        },
+        mime_type: pending.mime_type.clone(),
+        width: pending.width,
+        height: pending.height,
+        byte_size: pending.bytes.len(),
+        estimated_image_tokens: screenshot::estimated_image_tokens(pending.width, pending.height),
+        preparation_ms: pending.preparation_ms,
+        vision_capability: vision_capability.to_string(),
+        compatible: compatibility,
+        compatibility_message,
+    })
 }
 
 pub fn snapshot_of(session: &Session) -> SessionSnapshot {
@@ -805,6 +959,9 @@ pub fn snapshot_of(session: &Session) -> SessionSnapshot {
         memory: compute_memory_usage(session),
         automation_held: session.automation_held,
         listening: session.listening.snapshot(),
+        screenshot: screenshot_preview_info(session),
+        usage: metrics::session_usage_snapshot(session),
+        timing: metrics::session_timing_snapshot(session),
     }
 }
 
@@ -2178,6 +2335,8 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
         detector: DetectorSettings,
         resume_text: String,
         jd_text: String,
+        resume_summary: String,
+        jd_summary: String,
         resume_index: crate::interview::ResumeIndex,
         selected_project_id: Option<String>,
         manual_chat: bool,
@@ -2228,6 +2387,8 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
             detector: setup.interview.detector.clone(),
             resume_text,
             jd_text: jd.text.clone(),
+            resume_summary: resume.document.summary_text.clone(),
+            jd_summary: jd.summary_text.clone(),
             resume_index: resume.index.clone(),
             selected_project_id,
             manual_chat: setup.manual_chat,
@@ -2275,6 +2436,8 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
         ),
         resume_text: Some(copy.resume_text),
         jd_text: Some(copy.jd_text),
+        resume_summary: Some(copy.resume_summary),
+        jd_summary: Some(copy.jd_summary),
         resume_index: Some(copy.resume_index),
         selected_project_id: copy.selected_project_id,
         project_tech_choices: HashMap::new(),
@@ -2304,6 +2467,11 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
         transports: HashMap::new(),
         grounding_conflict_ack: None,
         automation_held: false,
+        metrics: MetricsState::default(),
+        screenshot: None,
+        screenshot_revision: 0,
+        screenshot_capture_open: false,
+        screenshot_capture_cancel: None,
     };
     context::rebuild_stable_cache(&mut session);
     context::refresh_cache(&mut session);
@@ -2327,6 +2495,10 @@ pub fn end_session(state: &AppState, session_id: Option<u64>) -> Result<(), Stri
         store.active.take()
     };
     if let Some(mut session) = taken {
+        if let Some(token) = session.screenshot_capture_cancel.take() {
+            token.store(true, AtomicOrdering::SeqCst);
+        }
+        session.screenshot = None;
         listening::shutdown_runtime(session.listening.runtime.take());
         if let Some(active) = &session.active_answer {
             let _ = active.cancel_tx.send(true);
@@ -2375,6 +2547,355 @@ pub fn get_review_documents(
     })
 }
 
+fn cancel_screenshot_worker(session: &mut Session) {
+    if let Some(token) = session.screenshot_capture_cancel.take() {
+        token.store(true, AtomicOrdering::SeqCst);
+    }
+}
+
+fn next_screenshot_revision(session: &mut Session) -> u64 {
+    let next = session.screenshot_revision.wrapping_add(1).max(1);
+    session.screenshot_revision = next;
+    next
+}
+
+fn sanitize_source_name(source_name: &str, kind: ScreenSourceKind) -> String {
+    let cleaned: String = source_name
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        match kind {
+            ScreenSourceKind::Display => "Selected display".to_string(),
+            ScreenSourceKind::Window => "Selected window".to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn begin_screenshot(
+    state: &AppState,
+    session_id: u64,
+    base_revision: u64,
+) -> Result<ScreenshotBeginResponse, String> {
+    let mut store = lock_store(state);
+    let session = session_mut(&mut store, session_id, Some(base_revision))?;
+    cancel_screenshot_worker(session);
+    session.screenshot = None;
+    let revision = next_screenshot_revision(session);
+    session.screenshot_capture_open = true;
+    session.screenshot_capture_cancel = Some(Arc::new(AtomicBool::new(false)));
+    automation::invalidate_pending(
+        session,
+        "Screenshot capture started; pending automatic work was invalidated. Fresh speech is required.",
+    );
+    bump_revision(session);
+    let snapshot = snapshot_of(session);
+    Ok(ScreenshotBeginResponse { revision, snapshot })
+}
+
+pub fn cancel_screenshot(
+    state: &AppState,
+    session_id: u64,
+    revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let mut store = lock_store(state);
+    let Some(session) = store.active.as_mut() else {
+        return Err("No active session.".to_string());
+    };
+    if session.id != session_id {
+        return Err("The session changed before the screenshot could be cancelled.".to_string());
+    }
+    if session.screenshot_revision == revision {
+        cancel_screenshot_worker(session);
+        session.screenshot = None;
+        session.screenshot_capture_open = false;
+        let _ = next_screenshot_revision(session);
+        bump_revision(session);
+    }
+    Ok(snapshot_of(session))
+}
+
+pub fn remove_screenshot(
+    state: &AppState,
+    session_id: u64,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let mut store = lock_store(state);
+    let session = session_mut(&mut store, session_id, Some(base_revision))?;
+    cancel_screenshot_worker(session);
+    let had_image = session.screenshot.take().is_some();
+    session.screenshot_capture_open = false;
+    if had_image {
+        let _ = next_screenshot_revision(session);
+    }
+    bump_revision(session);
+    Ok(snapshot_of(session))
+}
+
+pub fn discard_session_media(state: &AppState, session_id: u64) -> Result<SessionSnapshot, String> {
+    let mut store = lock_store(state);
+    let Some(session) = store.active.as_mut() else {
+        return Err("No active session.".to_string());
+    };
+    if session.id != session_id {
+        return Err("The session changed before the screenshot could be cleared.".to_string());
+    }
+    let had_media = session.screenshot.is_some()
+        || session.screenshot_capture_open
+        || session.screenshot_capture_cancel.is_some();
+    cancel_screenshot_worker(session);
+    session.screenshot = None;
+    session.screenshot_capture_open = false;
+    if had_media {
+        let _ = next_screenshot_revision(session);
+        bump_revision(session);
+    }
+    Ok(snapshot_of(session))
+}
+
+pub fn screenshot_preview_data_url(
+    state: &AppState,
+    session_id: u64,
+    revision: u64,
+) -> Option<String> {
+    let store = lock_store(state);
+    let session = store
+        .active
+        .as_ref()
+        .filter(|session| session.id == session_id)?;
+    let pending = session
+        .screenshot
+        .as_ref()
+        .filter(|pending| pending.revision == revision)?;
+    Some(format!(
+        "data:{};base64,{}",
+        pending.mime_type,
+        answer::base64_encode(pending.bytes.as_slice())
+    ))
+}
+
+fn reset_failed_capture(state: &AppState, session_id: u64, revision: u64) {
+    let mut store = lock_store(state);
+    let Some(session) = store.active.as_mut() else {
+        return;
+    };
+    if session.id != session_id || session.screenshot_revision != revision {
+        return;
+    }
+    session.screenshot_capture_open = false;
+    if let Some(token) = session.screenshot_capture_cancel.take() {
+        token.store(true, AtomicOrdering::SeqCst);
+    }
+}
+
+pub async fn capture_screenshot(
+    app: &AppHandle,
+    session_id: u64,
+    revision: u64,
+    source_id: String,
+    source_name: String,
+) -> Result<ScreenshotCaptureResponse, String> {
+    let (cancel_token, profile_key, setup_generation) = {
+        let state = app.state::<AppState>();
+        let store = lock_store(state.inner());
+        let Some(session) = store
+            .active
+            .as_ref()
+            .filter(|session| session.id == session_id)
+        else {
+            return Err("No active session.".to_string());
+        };
+        if session.screenshot_revision != revision || !session.screenshot_capture_open {
+            return Err(
+                "The screenshot capture was superseded or the preview was closed.".to_string(),
+            );
+        }
+        let token = session
+            .screenshot_capture_cancel
+            .clone()
+            .ok_or_else(|| "The screenshot capture was superseded.".to_string())?;
+        if token.load(AtomicOrdering::SeqCst) {
+            return Err("The screenshot capture was superseded.".to_string());
+        }
+        (token, session.profile_key.clone(), session.setup_generation)
+    };
+    let token_for_worker = cancel_token.clone();
+    let source_id_for_worker = source_id.clone();
+    let capture_result = tauri::async_runtime::spawn_blocking(
+        move || -> Result<screenshot::EncodedImage, screenshot::ScreenCaptureError> {
+            if token_for_worker.load(AtomicOrdering::SeqCst) {
+                return Err(screenshot::ScreenCaptureError::new(
+                    ScreenCaptureErrorKind::Cancelled,
+                    "The screenshot capture was superseded.",
+                ));
+            }
+            let frame = screenshot::capture_source(source_id_for_worker.as_str())?;
+            if token_for_worker.load(AtomicOrdering::SeqCst) {
+                return Err(screenshot::ScreenCaptureError::new(
+                    ScreenCaptureErrorKind::Cancelled,
+                    "The screenshot capture was superseded.",
+                ));
+            }
+            screenshot::encode_frame(frame, Some(token_for_worker.as_ref()))
+        },
+    )
+    .await;
+    let encoded = match capture_result {
+        Ok(Ok(encoded)) => encoded,
+        Ok(Err(error)) => {
+            let state = app.state::<AppState>();
+            reset_failed_capture(state.inner(), session_id, revision);
+            return Err(error.message);
+        }
+        Err(_) => {
+            let state = app.state::<AppState>();
+            reset_failed_capture(state.inner(), session_id, revision);
+            return Err("The screenshot capture failed.".to_string());
+        }
+    };
+    let preview_data_url = format!(
+        "data:{};base64,{}",
+        encoded.mime_type,
+        answer::base64_encode(encoded.bytes.as_slice())
+    );
+    let state = app.state::<AppState>();
+    let mut store = lock_store(state.inner());
+    let Some(session) = store.active.as_mut() else {
+        return Err("The session ended before the screenshot was ready.".to_string());
+    };
+    if session.id != session_id {
+        return Err("The session ended before the screenshot was ready.".to_string());
+    }
+    if session.setup_generation != setup_generation || session.profile_key != profile_key {
+        return Err(
+            "The profile changed before the screenshot was ready. Nothing was kept.".to_string(),
+        );
+    }
+    if cancel_token.load(AtomicOrdering::SeqCst)
+        || session.screenshot_revision != revision
+        || !session.screenshot_capture_open
+    {
+        return Err(
+            "The screenshot capture was superseded or the preview was closed.".to_string(),
+        );
+    }
+    let source_kind = if source_id.starts_with("display:") {
+        ScreenSourceKind::Display
+    } else {
+        ScreenSourceKind::Window
+    };
+    let clean_name = sanitize_source_name(source_name.as_str(), source_kind);
+    session.screenshot = Some(PendingScreenshot {
+        revision,
+        source_id,
+        source_name: clean_name,
+        source_kind,
+        mime_type: encoded.mime_type,
+        width: encoded.width,
+        height: encoded.height,
+        bytes: encoded.bytes,
+        preparation_ms: encoded.preparation_ms,
+    });
+    session.screenshot_capture_open = false;
+    session.screenshot_capture_cancel = None;
+    bump_revision(session);
+    let snapshot = snapshot_of(session);
+    Ok(ScreenshotCaptureResponse {
+        revision,
+        snapshot,
+        preview_data_url,
+    })
+}
+
+pub async fn capture_top_screenshot_auto(
+    app: &AppHandle,
+    session_id: u64,
+    revision: u64,
+) -> Result<ScreenshotCaptureResponse, String> {
+    let selected = tauri::async_runtime::spawn_blocking(screenshot::top_window_source).await;
+    let (source_id, source_name) = match selected {
+        Ok(Ok(source)) => source,
+        Ok(Err(error)) => {
+            let state = app.state::<AppState>();
+            reset_failed_capture(state.inner(), session_id, revision);
+            return Err(error.message);
+        }
+        Err(_) => {
+            let state = app.state::<AppState>();
+            reset_failed_capture(state.inner(), session_id, revision);
+            return Err("The screenshot capture failed.".to_string());
+        }
+    };
+    capture_screenshot(app, session_id, revision, source_id, source_name).await
+}
+
+pub fn sync_session_clock(state: &AppState, session_id: u64) -> Result<SessionClockSync, String> {
+    let store = lock_store(state);
+    let session = store
+        .active
+        .as_ref()
+        .filter(|session| session.id == session_id)
+        .ok_or_else(|| "No active session.".to_string())?;
+    Ok(SessionClockSync {
+        session_ms: metrics::session_now_ms(session),
+    })
+}
+
+pub fn acknowledge_ui_render(
+    state: &AppState,
+    session_id: u64,
+    attempt_id: String,
+    operation_id: u64,
+    mapped_session_ms: u64,
+    uncertainty_ms: u64,
+) -> Result<(), String> {
+    let mut store = lock_store(state);
+    let Some(session) = store.active.as_mut() else {
+        return Ok(());
+    };
+    if session.id != session_id {
+        return Ok(());
+    }
+    let _ = metrics::record_ui_render_ack(
+        session,
+        attempt_id.as_str(),
+        operation_id,
+        mapped_session_ms.min(u32::MAX as u64 * 1000),
+        uncertainty_ms.min(5_000),
+    );
+    Ok(())
+}
+
+pub fn set_question_missed(
+    state: &AppState,
+    session_id: u64,
+    question_id: String,
+    missed: bool,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let mut store = lock_store(state);
+    let session = session_mut(&mut store, session_id, Some(base_revision))?;
+    let Some(question) = session
+        .questions
+        .iter_mut()
+        .find(|question| question.id == question_id)
+    else {
+        return Err("That question is not in this session.".to_string());
+    };
+    let changed = question.missed_by_user != missed;
+    if changed {
+        question.missed_by_user = missed;
+    }
+    if changed {
+        bump_revision(session);
+    }
+    Ok(snapshot_of(session))
+}
+
 fn restore_selection(session: &mut Session, previous: Option<String>) {
     session.selected_project_id = previous;
 }
@@ -2392,13 +2913,22 @@ pub(crate) fn retire_active_attempt(session: &mut Session, message: &str) {
         return;
     };
     let _ = active.cancel_tx.send(true);
+    let mut was_active = false;
     if let Some(attempt) = find_attempt_mut(session, &active.question_id, &active.attempt_id) {
         if attempt.status.is_active() {
+            was_active = true;
             attempt.status = AttemptStatus::Stopped;
             attempt.error_code = Some(AnswerErrorCode::Stopped);
             attempt.message = Some(message.to_string());
             attempt.context_changed = true;
         }
+    }
+    if was_active {
+        session.metrics.reliability.early_cancellations = session
+            .metrics
+            .reliability
+            .early_cancellations
+            .saturating_add(1);
     }
     clear_problem_draft_reference(session, &active.question_id, &active.attempt_id);
 }
@@ -2421,23 +2951,85 @@ pub(crate) fn prepare_dispatch_locked(
         automatic,
         base_revision: _,
         submission_id,
+        timing,
+        screenshot_revision,
     } = input;
+    let mut timing = timing;
     let text = match speech_draft_id.as_deref() {
         Some(draft_id) => {
             let draft_text = listening::draft_text(session, draft_id)
                 .ok_or_else(|| "That speech draft is no longer available.".to_string())?;
+            let draft_timing = listening::draft_timing(session, draft_id);
+            if timing.finalized_transcript_ms.is_none() {
+                timing.finalized_transcript_ms = draft_timing.finalized_ms;
+            }
+            if timing.last_word_end_ms.is_none() {
+                timing.last_word_end_ms = draft_timing.last_word_end_ms;
+            }
             validate_question_text(&draft_text)?
         }
         None => validate_question_text(&text)?,
     };
+    if speech_draft_id.is_some() && screenshot_revision.is_some() {
+        return Err(
+            "Screenshots cannot be attached to a speech draft. Combine the speech into the typed question instead."
+                .to_string(),
+        );
+    }
+    let screenshot_meta = match screenshot_revision {
+        Some(revision) => {
+            let Some(pending) = session
+                .screenshot
+                .as_ref()
+                .filter(|pending| pending.revision == revision)
+            else {
+                return Err(
+                    "The screenshot changed or is no longer available. Review the preview before sending."
+                        .to_string(),
+                );
+            };
+            if session.model.vision == VisionCapability::Unsupported {
+                return Err(
+                    "The selected model does not support image input. Choose another compatible model or remove the screenshot before sending."
+                        .to_string(),
+                );
+            }
+            if !matches!(pending.mime_type.as_str(), "image/png" | "image/jpeg")
+                || pending.bytes.is_empty()
+                || pending.bytes.len() > screenshot::MAX_IMAGE_BYTES
+            {
+                return Err(
+                    "The screenshot preview is not a valid bounded PNG or JPEG. Remove it and retake the screenshot."
+                        .to_string(),
+                );
+            }
+            Some((
+                pending.revision,
+                pending.width,
+                pending.height,
+                pending.mime_type.clone(),
+            ))
+        }
+        None => None,
+    };
+    let has_screenshot = screenshot_meta.is_some();
+    let image_estimated_tokens = screenshot_meta
+        .as_ref()
+        .map(|(_, width, height, _)| screenshot::estimated_image_tokens(*width, *height));
     if let Some(submission) = submission_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
         if session.claimed_submissions.contains(submission) {
+            session.metrics.reliability.duplicate_attempts_suppressed = session
+                .metrics
+                .reliability
+                .duplicate_attempts_suppressed
+                .saturating_add(1);
             return Err("This request was already sent.".to_string());
         }
     }
     if session.active_answer.is_some() {
         return Err("Abort the current answer before sending another question.".to_string());
     }
+    let approved_at = metrics::session_now_ms(session);
     let memory_before = compute_memory_usage(session);
     if memory_before.exceeded
         || memory_before
@@ -2462,9 +3054,15 @@ pub(crate) fn prepare_dispatch_locked(
         .map(|question| question.note.is_none())
         .unwrap_or(true);
     let local_spoken_unknown =
-        is_what_did_you_say_question(&text) && previous_has_no_note;
+        !automatic && is_what_did_you_say_question(&text) && previous_has_no_note;
+    if local_spoken_unknown && has_screenshot {
+        return Err(
+            "This message is answered locally without using the screenshot. Remove the screenshot or ask a provider question."
+                .to_string(),
+        );
+    }
 
-    if !local_spoken_unknown
+    if !automatic && !local_spoken_unknown
         && session.context_scope == ContextScope::ProblemOnly
         && looks_personal_question(&text)
         && !allow_personal_in_problem_only
@@ -2514,6 +3112,11 @@ pub(crate) fn prepare_dispatch_locked(
         }
     } else {
         classify_topic(session, &text, reply_target.as_ref())?
+    };
+    let decision = if automatic && matches!(&decision, TopicDecision::Ambiguous) {
+        TopicDecision::New
+    } else {
+        decision
     };
     if matches!(&decision, TopicDecision::Ambiguous) {
         let mut prompt = GroundingPrompt::empty(
@@ -2579,7 +3182,7 @@ pub(crate) fn prepare_dispatch_locked(
     if !local_spoken_unknown && session.context_scope == ContextScope::InterviewContext {
         let analysis = analyze_grounding(session, &text);
         auto_project_id = analysis.auto_project_id;
-        if let Some(prompt) = analysis.prompt {
+        if let Some(prompt) = analysis.prompt.filter(|_| !automatic) {
             let status = match prompt.kind {
                 GroundingPromptKind::ReplyTo => SendStatus::NeedsReplyTo,
                 GroundingPromptKind::ProjectChoice => SendStatus::NeedsProjectChoice,
@@ -2615,7 +3218,12 @@ pub(crate) fn prepare_dispatch_locked(
             linked_snippet: linked_snippet.as_ref(),
             problem_override: Some(&problem_candidate),
         };
-        match context::build_dispatch_context(session, &dispatch) {
+        match context::build_dispatch_context(
+            session,
+            &dispatch,
+            image_estimated_tokens.unwrap_or(0),
+            has_screenshot,
+        ) {
             Ok(context) => Some(context),
             Err(error) => {
                 restore_selection(session, previous_selected.clone());
@@ -2623,6 +3231,7 @@ pub(crate) fn prepare_dispatch_locked(
             }
         }
     };
+    let context_ready_at = metrics::session_now_ms(session);
 
     let snippet_bytes = linked_snippet
         .as_ref()
@@ -2646,6 +3255,32 @@ pub(crate) fn prepare_dispatch_locked(
             task: None,
         });
     }
+
+    let pending_screenshot = if let Some(meta) = screenshot_meta.as_ref() {
+        let taken = session
+            .screenshot
+            .take()
+            .filter(|pending| pending.revision == meta.0);
+        let Some(taken) = taken else {
+            restore_selection(session, previous_selected.clone());
+            return Err(
+                "The screenshot changed or is no longer available. Review the preview before sending."
+                    .to_string(),
+            );
+        };
+        Some(taken)
+    } else {
+        None
+    };
+    let screenshot_marker = pending_screenshot.as_ref().map(|pending| ScreenshotMarker {
+        width: pending.width,
+        height: pending.height,
+        mime_type: pending.mime_type.clone(),
+    });
+    let answer_image = pending_screenshot.map(|pending| AnswerImage {
+        mime_type: pending.mime_type,
+        bytes: pending.bytes,
+    });
 
     let record_source = if record_as_speech || speech_draft_id.is_some() {
         RecordSource::SpeechDraft
@@ -2700,6 +3335,8 @@ pub(crate) fn prepare_dispatch_locked(
             None
         },
         withdrawn: false,
+        screenshot: screenshot_marker,
+        missed_by_user: false,
     });
 
     bump_context_revision(session);
@@ -2718,6 +3355,9 @@ pub(crate) fn prepare_dispatch_locked(
         u64,
         usize,
         watch::Receiver<bool>,
+        Option<AnswerImage>,
+        bool,
+        Instant,
     )> = None;
 
     if local_spoken_unknown {
@@ -2742,6 +3382,7 @@ pub(crate) fn prepare_dispatch_locked(
             gemini_thinking: GeminiThinkingSetting::ProviderDefault,
             sources: Vec::new(),
             timing: AttemptTiming::default(),
+            usage: None,
             automatic: false,
             context_revision: session.context_revision,
             operation_id: 0,
@@ -2752,6 +3393,38 @@ pub(crate) fn prepare_dispatch_locked(
         session.next_operation_id = operation_id;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let context = built.expect("provider context built");
+        let compact_context = context.compact;
+        let estimated_input_tokens = context
+            .input_tokens
+            .saturating_sub(image_estimated_tokens.unwrap_or(0));
+        let attempt_timing = AttemptTiming {
+            request_started_at_session_ms: Some(approved_at),
+            approved_at_session_ms: Some(approved_at),
+            context_ready_at_session_ms: Some(context_ready_at),
+            final_transcript_at_session_ms: timing.finalized_transcript_ms,
+            estimated_last_word_end_session_ms: timing.last_word_end_ms,
+            decision_start_at_session_ms: timing.decision_start_ms,
+            decision_ready_at_session_ms: timing.decision_ready_ms,
+            guard_end_at_session_ms: timing.guard_end_ms,
+            guard_ms: timing.guard_ms,
+            queue_enter_at_session_ms: timing.queue_enter_ms,
+            queue_exit_at_session_ms: timing.queue_exit_ms,
+            route: timing.route.clone(),
+            provisional_reused: timing.provisional_reused,
+            decision_requests: timing.decision_requests,
+            input_type: Some(if has_screenshot {
+                "screenshot".to_string()
+            } else {
+                "text".to_string()
+            }),
+            queued: timing.queued || timing.queue_enter_ms.is_some(),
+            scope_at_dispatch: Some(metrics::scope_code(session.context_scope).to_string()),
+            compact_context,
+            estimated_input_tokens,
+            image_estimated_tokens,
+            connection_reused: None,
+            ..AttemptTiming::default()
+        };
         let attempt = AnswerAttempt {
             id: attempt_id.clone(),
             sequence: attempt_seq,
@@ -2772,17 +3445,20 @@ pub(crate) fn prepare_dispatch_locked(
             prefer_low_latency: session.prefer_low_latency,
             gemini_thinking: session.gemini_thinking,
             sources: context.sources.clone(),
-            timing: AttemptTiming {
-                request_started_at_session_ms: Some(elapsed_session_ms(session)),
-                first_visible_text_ms: None,
-                first_code_line_ms: None,
-                total_ms: None,
-            },
+            timing: attempt_timing,
+            usage: None,
             automatic,
             context_revision: session.context_revision,
             operation_id,
         };
         session.questions[question_index].attempts.push(attempt);
+        if automatic {
+            session.metrics.reliability.auto_sends = session
+                .metrics
+                .reliability
+                .auto_sends
+                .saturating_add(1);
+        }
         session.active_answer = Some(ActiveAnswer {
             question_id: question_id.clone(),
             attempt_id: attempt_id.clone(),
@@ -2802,6 +3478,9 @@ pub(crate) fn prepare_dispatch_locked(
             session.credential_revision,
             available_answer_bytes,
             cancel_rx,
+            answer_image,
+            effective_mode == ResponseMode::CodeOnly,
+            session.started_at,
         ));
     }
 
@@ -2832,6 +3511,9 @@ pub(crate) fn prepare_dispatch_locked(
             credential_revision,
             max_answer_bytes,
             cancel_rx,
+            image,
+            code_only,
+            session_started_at,
         )| PendingAnswerTask {
             session_id,
             question_id,
@@ -2845,6 +3527,9 @@ pub(crate) fn prepare_dispatch_locked(
             credential_revision,
             max_answer_bytes,
             cancel_rx,
+            image,
+            code_only,
+            session_started_at,
             sink: sink.clone(),
         },
     );
@@ -2899,6 +3584,7 @@ pub fn send_question(
     base_revision: u64,
     allow_personal_in_problem_only: bool,
     speech_draft_id: Option<String>,
+    screenshot_revision: Option<u64>,
     options: SendOptions,
     channel: Channel<AnswerChannelEvent>,
 ) -> Result<SendQuestionOutcome, String> {
@@ -2906,12 +3592,16 @@ pub fn send_question(
     let prepared = {
         let mut store = lock_store(state);
         let session = session_mut(&mut store, session_id, Some(base_revision))?;
-        if options.replace_current {
-            retire_active_attempt(
-                session,
-                "Stopped so the manual question could be sent.",
-            );
+        if options.replace_current && session.active_answer.is_some() {
+            validate_question_text(&text)?;
+            retire_active_attempt(session, "Stopped when a new message was sent.");
+            bump_revision(session);
         }
+        let timing = if screenshot_revision.is_some() {
+            DispatchTimingInput::for_screenshot()
+        } else {
+            DispatchTimingInput::for_text()
+        };
         let input = DispatchInput {
             text,
             speech_draft_id,
@@ -2924,6 +3614,8 @@ pub fn send_question(
             automatic: false,
             base_revision: Some(base_revision),
             submission_id: options.submission_id,
+            timing,
+            screenshot_revision,
         };
         prepare_dispatch_locked(session, session_id, input, sink.clone())?
     };
@@ -2954,6 +3646,8 @@ pub fn send_question_from_send_now(
             automatic: false,
             base_revision: None,
             submission_id: None,
+            timing: DispatchTimingInput::for_text(),
+            screenshot_revision: None,
         };
         prepare_dispatch_locked(session, session_id, input, sink.clone())?
     };
@@ -2983,6 +3677,10 @@ pub fn send_queued_automatic(
                 "Stopped so the queued question could be sent.",
             );
         }
+        let mut queued_timing = queued.spec.timing.clone();
+        queued_timing.queue_exit_ms = Some(metrics::session_now_ms(session));
+        queued_timing.queued = true;
+        let held_timing = metrics::AutoGroupTiming::from_dispatch(&queued_timing);
         let input = DispatchInput {
             text: queued.spec.text.clone(),
             speech_draft_id: None,
@@ -2998,6 +3696,8 @@ pub fn send_queued_automatic(
             automatic: false,
             base_revision: None,
             submission_id: None,
+            timing: queued_timing,
+            screenshot_revision: None,
         };
         match prepare_dispatch_locked(session, session_id, input, sink.clone()) {
             Ok(prepared) => prepared,
@@ -3017,6 +3717,19 @@ pub fn send_queued_automatic(
                     None,
                     Some(queued.spec.route.as_str().to_string()),
                 );
+                if draft_id.is_some() {
+                    session.metrics.reliability.held_drafts = session
+                        .metrics
+                        .reliability
+                        .held_drafts
+                        .saturating_add(1);
+                    let _ = metrics::record_held_turn(
+                        session,
+                        HoldKind::QueuedContextChanged,
+                        false,
+                        &held_timing,
+                    );
+                }
                 bump_revision(session);
                 session.listening.touch();
                 return Err(if draft_id.is_some() {
@@ -3113,6 +3826,8 @@ pub fn merge_and_regenerate(
             automatic: false,
             base_revision: None,
             submission_id: None,
+            timing: DispatchTimingInput::for_text(),
+            screenshot_revision: None,
         };
         // Explicitly reply to the merged target question.
         let input = DispatchInput {
@@ -3196,7 +3911,7 @@ pub fn retry_answer(
             .iter()
             .position(|question| question.id == question_id)
             .ok_or_else(|| "That question is not in this session.".to_string())?;
-        let (question_text, question_record_id, question_mode, question_language, question_topic, question_reply_to, question_snippet, latest_attempt) = {
+        let (question_text, question_record_id, question_mode, question_language, question_topic, question_reply_to, question_snippet, latest_attempt, question_screenshot) = {
             let question = &session.questions[question_index];
             let latest = question
                 .attempts
@@ -3212,10 +3927,17 @@ pub fn retry_answer(
                 question.reply_to_ids.clone(),
                 question.linked_snippet.clone(),
                 latest,
+                question.screenshot.clone(),
             )
         };
         if latest_attempt.origin == AttemptOrigin::LocalNotice {
             return Err("There is nothing to retry for this local notice.".to_string());
+        }
+        if question_screenshot.is_some() {
+            return Err(
+                "This question used a screenshot that is no longer available. Retake the screenshot or paste the text to ask again."
+                    .to_string(),
+            );
         }
         if latest_attempt.status.is_active() {
             return Err("An answer is already in progress for this question.".to_string());
@@ -3271,8 +3993,12 @@ pub fn retry_answer(
             linked_snippet: question_snippet.as_ref(),
             problem_override: Some(&problem),
         };
-        let built =
-            context::build_dispatch_context(session, &dispatch).map_err(context_error_message)?;
+        let approved_at = metrics::session_now_ms(session);
+        let built = context::build_dispatch_context(session, &dispatch, 0, false)
+            .map_err(context_error_message)?;
+        let context_ready_at = metrics::session_now_ms(session);
+        let compact_context = built.compact;
+        let estimated_input_tokens = built.input_tokens;
         let max_answer_bytes = MAX_ANSWER_BYTES
             .min(SESSION_MEMORY_LIMIT_BYTES.saturating_sub(memory.used_bytes));
         if max_answer_bytes == 0 {
@@ -3308,11 +4034,16 @@ pub fn retry_answer(
             gemini_thinking: session.gemini_thinking,
             sources: built.sources.clone(),
             timing: AttemptTiming {
-                request_started_at_session_ms: Some(elapsed_session_ms(session)),
-                first_visible_text_ms: None,
-                first_code_line_ms: None,
-                total_ms: None,
+                request_started_at_session_ms: Some(approved_at),
+                approved_at_session_ms: Some(approved_at),
+                context_ready_at_session_ms: Some(context_ready_at),
+                input_type: Some("text".to_string()),
+                scope_at_dispatch: Some(metrics::scope_code(session.context_scope).to_string()),
+                compact_context,
+                estimated_input_tokens,
+                ..AttemptTiming::default()
             },
+            usage: None,
             automatic: false,
             context_revision: session.context_revision,
             operation_id,
@@ -3339,6 +4070,9 @@ pub fn retry_answer(
             credential_revision: session.credential_revision,
             max_answer_bytes,
             cancel_rx,
+            image: None,
+            code_only: question_mode == ResponseMode::CodeOnly,
+            session_started_at: session.started_at,
             sink: sink.clone(),
         };
         (snapshot, task)
@@ -3697,6 +4431,11 @@ pub fn add_project_correction(
         None,
         Some(correction_id),
     );
+    session.metrics.reliability.corrections = session
+        .metrics
+        .reliability
+        .corrections
+        .saturating_add(1);
     invalidate_context_after_change(session, true);
     bump_revision(session);
     Ok(snapshot_of(session))
@@ -3971,6 +4710,8 @@ pub(crate) struct DispatchInput {
     pub automatic: bool,
     pub base_revision: Option<u64>,
     pub submission_id: Option<String>,
+    pub timing: DispatchTimingInput,
+    pub screenshot_revision: Option<u64>,
 }
 
 pub(crate) struct PreparedQuestion {
@@ -3992,6 +4733,9 @@ pub(crate) struct PendingAnswerTask {
     pub credential_revision: u64,
     pub max_answer_bytes: usize,
     pub cancel_rx: watch::Receiver<bool>,
+    pub image: Option<AnswerImage>,
+    pub code_only: bool,
+    pub session_started_at: Instant,
     pub sink: AnswerSink,
 }
 
@@ -4000,7 +4744,7 @@ async fn get_or_create_transport(
     session_id: u64,
     provider: AnswerProvider,
     credential_revision: u64,
-) -> Result<Arc<AnswerTransport>, AnswerErrorCode> {
+) -> Result<(Arc<AnswerTransport>, bool), AnswerErrorCode> {
     let (app_id, profile_key) = {
         let state = app.state::<AppState>();
         let state_ref = state.inner();
@@ -4019,7 +4763,7 @@ async fn get_or_create_transport(
             .get(&provider)
             .filter(|entry| entry.credential_revision == credential_revision)
         {
-            return Ok(cached.transport.clone());
+            return Ok((cached.transport.clone(), true));
         }
         (state_ref.app_id.clone(), session.profile_key.clone())
     };
@@ -4059,7 +4803,7 @@ async fn get_or_create_transport(
             transport: transport.clone(),
         },
     );
-    Ok(transport)
+    Ok((transport, false))
 }
 
 fn update_attempt_delta(
@@ -4134,15 +4878,36 @@ fn fail_accepted_attempt(
     if !matches_active {
         return;
     }
+    let mut was_active = false;
     if let Some(attempt) = find_attempt_mut(session, question_id, attempt_id) {
+        was_active = attempt.status.is_active();
         attempt.status = AttemptStatus::Stopped;
         attempt.error_code = Some(AnswerErrorCode::Stopped);
         attempt.message = Some(
             "The answer was stopped because the window connection was lost.".to_string(),
         );
     }
+    if was_active {
+        session.metrics.reliability.early_cancellations = session
+            .metrics
+            .reliability
+            .early_cancellations
+            .saturating_add(1);
+    }
     session.active_answer = None;
     bump_revision(session);
+}
+
+struct AttemptRunMeasurements {
+    dispatch_session_ms: Option<u64>,
+    first_visible_received_session_ms: Option<u64>,
+    first_code_line_received_session_ms: Option<u64>,
+    first_closed_code_block_session_ms: Option<u64>,
+    first_useful_received_session_ms: Option<u64>,
+    first_useful_kind: Option<String>,
+    unfinished_code_block: bool,
+    terminal_session_ms: Option<u64>,
+    connection_reused: Option<bool>,
 }
 
 fn finalize_attempt(
@@ -4153,6 +4918,7 @@ fn finalize_attempt(
     operation_id: u64,
     outcome: StreamOutcome,
     send_failed: bool,
+    measurements: AttemptRunMeasurements,
     sink: AnswerSink,
 ) {
     let status = match outcome.status {
@@ -4192,6 +4958,19 @@ fn finalize_attempt(
     } else {
         None
     };
+    let status_text = match status {
+        AttemptStatus::Completed => "completed",
+        AttemptStatus::Stopped => "stopped",
+        AttemptStatus::Failed => "failed",
+        AttemptStatus::Incomplete => "incomplete",
+        AttemptStatus::Starting | AttemptStatus::Streaming => "incomplete",
+    };
+    let unfinished_code_block = measurements.unfinished_code_block;
+    let sample_status_text = if status == AttemptStatus::Completed && unfinished_code_block {
+        "incomplete"
+    } else {
+        status_text
+    };
 
     let state = app.state::<AppState>();
     let snapshot = {
@@ -4214,6 +4993,9 @@ fn finalize_attempt(
         if !matches_active {
             return;
         }
+        let current_scope = metrics::scope_code(session.context_scope).to_string();
+        let mut usage_record: Option<(String, String, String, Option<ProviderUsage>)> = None;
+        let mut sample_record: Option<SampleInput> = None;
         let completed_valid = if let Some(question) = session
             .questions
             .iter_mut()
@@ -4231,9 +5013,102 @@ fn finalize_attempt(
                 attempt.message = message;
                 attempt.retry_after_secs = outcome.retry_after_secs;
                 attempt.retry_available_at_ms = retry_available_at_ms;
-                attempt.timing.first_visible_text_ms = outcome.first_visible_text_ms;
-                attempt.timing.first_code_line_ms = outcome.first_code_line_ms;
-                attempt.timing.total_ms = Some(outcome.total_ms);
+                let mut timing = attempt.timing.clone();
+                timing.first_visible_text_ms = outcome.first_visible_text_ms;
+                timing.first_code_line_ms = outcome.first_code_line_ms;
+                timing.total_ms = Some(outcome.total_ms);
+                timing.dispatch_at_session_ms = measurements.dispatch_session_ms;
+                timing.first_visible_received_at_session_ms =
+                    measurements.first_visible_received_session_ms;
+                timing.first_code_line_received_at_session_ms =
+                    measurements.first_code_line_received_session_ms;
+                timing.first_closed_code_block_at_session_ms =
+                    measurements.first_closed_code_block_session_ms;
+                timing.first_useful_text_received_at_session_ms =
+                    measurements.first_useful_received_session_ms;
+                timing.first_useful_kind = measurements.first_useful_kind.clone();
+                timing.unfinished_code_block = measurements.unfinished_code_block;
+                timing.terminal_at_session_ms = measurements.terminal_session_ms;
+                timing.connection_reused = measurements.connection_reused;
+                attempt.timing = timing.clone();
+                let reported_usage = outcome.usage.clone().filter(|entry| entry.has_any());
+                attempt.usage = reported_usage.clone();
+                let provider_id = attempt
+                    .provider
+                    .map(|provider| provider.id().to_string())
+                    .unwrap_or_default();
+                let model_id = attempt.model_id.clone().unwrap_or_default();
+                let scope = timing
+                    .scope_at_dispatch
+                    .clone()
+                    .unwrap_or_else(|| current_scope.clone());
+                let input_type = timing
+                    .input_type
+                    .clone()
+                    .unwrap_or_else(|| "text".to_string());
+                let submission = if attempt.automatic { "automatic" } else { "manual" }.to_string();
+                let queued = timing.queued || timing.queue_enter_at_session_ms.is_some();
+                let connection = match timing.connection_reused {
+                    Some(true) => "reused",
+                    Some(false) => "first",
+                    None => "unknown",
+                }
+                .to_string();
+                let sample_timing = SampleTiming {
+                    approved_at_ms: timing.approved_at_session_ms,
+                    context_ready_ms: timing.context_ready_at_session_ms,
+                    dispatch_ms: timing.dispatch_at_session_ms,
+                    first_visible_received_ms: timing.first_visible_received_at_session_ms,
+                    first_ui_render_ms: timing.first_ui_render_at_session_ms,
+                    ui_render_uncertainty_ms: timing.ui_render_uncertainty_ms,
+                    terminal_ms: timing.terminal_at_session_ms,
+                    final_transcript_ms: timing.final_transcript_at_session_ms,
+                    estimated_last_word_end_ms: timing.estimated_last_word_end_session_ms,
+                    decision_start_ms: timing.decision_start_at_session_ms,
+                    decision_ready_ms: timing.decision_ready_at_session_ms,
+                    guard_end_ms: timing.guard_end_at_session_ms,
+                    queue_enter_ms: timing.queue_enter_at_session_ms,
+                    queue_exit_ms: timing.queue_exit_at_session_ms,
+                    first_useful_received_ms: timing.first_useful_text_received_at_session_ms,
+                    first_useful_kind: timing.first_useful_kind.clone(),
+                    first_code_line_received_ms: timing.first_code_line_received_at_session_ms,
+                    first_closed_code_block_received_ms: timing
+                        .first_closed_code_block_at_session_ms,
+                    unfinished_code_block: timing.unfinished_code_block,
+                };
+                let sample_context = SampleContext {
+                    estimated_input_tokens: timing.estimated_input_tokens,
+                    image_estimated_tokens: timing.image_estimated_tokens,
+                    compact_context: timing.compact_context,
+                    decision_requests: timing.decision_requests,
+                    reused_early_result: timing.provisional_reused,
+                    provider_usage_reported: reported_usage.is_some(),
+                };
+                sample_record = Some(SampleInput {
+                    operation_id: Some(operation_id),
+                    provider: provider_id.clone(),
+                    model_id: model_id.clone(),
+                    scope: scope.clone(),
+                    input_type,
+                    submission,
+                    queued,
+                    connection,
+                    guard_ms: timing.guard_ms,
+                    route: timing.route.clone(),
+                    provisional_reused: Some(timing.provisional_reused),
+                    status: sample_status_text.to_string(),
+                    error_code: if unfinished_code_block && status == AttemptStatus::Completed {
+                        Some("unfinished_code_block".to_string())
+                    } else {
+                        error_code.map(|code| code.as_str().to_string())
+                    },
+                    hold_kind: None,
+                    timing: sample_timing,
+                    context: sample_context,
+                });
+                if !provider_id.is_empty() {
+                    usage_record = Some((provider_id, model_id, scope, reported_usage));
+                }
                 (
                     status == AttemptStatus::Completed
                         && attempt.origin == AttemptOrigin::Provider
@@ -4253,6 +5128,50 @@ fn finalize_attempt(
             .unwrap_or(false)
         {
             session.active_answer = None;
+        }
+        match status {
+            AttemptStatus::Stopped => {
+                session.metrics.reliability.early_cancellations = session
+                    .metrics
+                    .reliability
+                    .early_cancellations
+                    .saturating_add(1);
+            }
+            AttemptStatus::Incomplete => {
+                session.metrics.reliability.incomplete_streams = session
+                    .metrics
+                    .reliability
+                    .incomplete_streams
+                    .saturating_add(1);
+            }
+            AttemptStatus::Completed if unfinished_code_block => {
+                session.metrics.reliability.incomplete_streams = session
+                    .metrics
+                    .reliability
+                    .incomplete_streams
+                    .saturating_add(1);
+            }
+            _ => {}
+        }
+        if error_code == Some(AnswerErrorCode::Timeout) {
+            session.metrics.reliability.timeouts = session
+                .metrics
+                .reliability
+                .timeouts
+                .saturating_add(1);
+        }
+        if let Some((service, model_id, scope, usage)) = usage_record {
+            metrics::record_answer_operation(
+                session,
+                operation_id,
+                service.as_str(),
+                model_id.as_str(),
+                scope.as_str(),
+                usage.as_ref(),
+            );
+        }
+        if let Some(sample_input) = sample_record {
+            let _ = metrics::record_sample(session, sample_input);
         }
         let (is_valid_completion, topic_id) = completed_valid;
         if is_valid_completion {
@@ -4275,6 +5194,7 @@ fn finalize_attempt(
         snapshot,
     });
     automation::after_answer_finished(app, session_id);
+    automation::dispatch_transcripts(app, session_id);
 }
 
 async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
@@ -4291,18 +5211,23 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
         credential_revision,
         max_answer_bytes,
         cancel_rx,
+        image,
+        code_only,
+        session_started_at,
         sink,
     } = task;
 
     let operation_started = Instant::now();
-    let transport = get_or_create_transport(&app, session_id, provider, credential_revision).await;
+    let transport_result =
+        get_or_create_transport(&app, session_id, provider, credential_revision).await;
     let mut send_failed = false;
-    let outcome = match transport {
-        Ok(transport) => {
+    let (outcome, measurements) = match transport_result {
+        Ok((transport, connection_reused)) => {
             let pre_stream_ms = operation_started.elapsed().as_millis() as u64;
             let lower_gemini_thinking = provider == AnswerProvider::Gemini
                 && gemini_thinking == GeminiThinkingSetting::Low
                 && gemini_supports_lower_thinking(&model);
+            let timeline = Arc::new(AnswerTimeline::new(session_started_at));
             let plan = AnswerPlan {
                 provider,
                 model,
@@ -4311,6 +5236,9 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
                 prefer_low_latency,
                 lower_gemini_thinking,
                 max_answer_bytes,
+                image,
+                code_only,
+                timeline: Some(timeline.clone()),
             };
             let app_for_delta = app.clone();
             let delta_sink = sink.clone();
@@ -4345,6 +5273,38 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
                 };
                 answer::stream_answer(plan, transport, cancel_rx, &mut on_delta).await
             };
+            let raw_first_visible = outcome_block.first_visible_text_ms;
+            let raw_first_code_line = outcome_block.first_code_line_ms;
+            let raw_first_useful = outcome_block.first_useful_text_ms;
+            let raw_closed_block = outcome_block.first_closed_code_block_ms;
+            let raw_total = outcome_block.total_ms;
+            let dispatch_session_ms = timeline.dispatch_session_ms();
+            let first_visible_received_session_ms = dispatch_session_ms.and_then(|dispatch| {
+                raw_first_visible.map(|value| dispatch.saturating_add(value))
+            });
+            let first_code_line_received_session_ms = dispatch_session_ms.and_then(|dispatch| {
+                raw_first_code_line.map(|value| dispatch.saturating_add(value))
+            });
+            let first_closed_code_block_session_ms = dispatch_session_ms.and_then(|dispatch| {
+                raw_closed_block.map(|value| dispatch.saturating_add(value))
+            });
+            let first_useful_received_session_ms = dispatch_session_ms.and_then(|dispatch| {
+                raw_first_useful.map(|value| dispatch.saturating_add(value))
+            });
+            let terminal_session_ms = dispatch_session_ms
+                .map(|dispatch| dispatch.saturating_add(raw_total))
+                .or_else(|| Some(session_started_at.elapsed().as_millis() as u64));
+            let measurements = AttemptRunMeasurements {
+                dispatch_session_ms,
+                first_visible_received_session_ms,
+                first_code_line_received_session_ms,
+                first_closed_code_block_session_ms,
+                first_useful_received_session_ms,
+                first_useful_kind: outcome_block.first_useful_kind.clone(),
+                unfinished_code_block: outcome_block.unfinished_code_block,
+                terminal_session_ms,
+                connection_reused: Some(connection_reused),
+            };
             if pre_stream_ms > 0 {
                 outcome_block.total_ms = outcome_block.total_ms.saturating_add(pre_stream_ms);
                 outcome_block.first_visible_text_ms = outcome_block
@@ -4354,18 +5314,37 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
                     .first_code_line_ms
                     .map(|value| value.saturating_add(pre_stream_ms));
             }
-            outcome_block
+            (outcome_block, measurements)
         }
-        Err(code) => StreamOutcome {
-            status: StreamStatus::Failed,
-            text: String::new(),
-            error_code: Some(code),
-            error_message: Some(code.message().to_string()),
-            retry_after_secs: None,
-            first_visible_text_ms: None,
-            first_code_line_ms: None,
-            total_ms: operation_started.elapsed().as_millis() as u64,
-        },
+        Err(code) => {
+            let outcome = StreamOutcome {
+                status: StreamStatus::Failed,
+                text: String::new(),
+                error_code: Some(code),
+                error_message: Some(code.message().to_string()),
+                retry_after_secs: None,
+                first_visible_text_ms: None,
+                first_code_line_ms: None,
+                total_ms: operation_started.elapsed().as_millis() as u64,
+                usage: None,
+                first_useful_text_ms: None,
+                first_useful_kind: None,
+                first_closed_code_block_ms: None,
+                unfinished_code_block: false,
+            };
+            let measurements = AttemptRunMeasurements {
+                dispatch_session_ms: None,
+                first_visible_received_session_ms: None,
+                first_code_line_received_session_ms: None,
+                first_closed_code_block_session_ms: None,
+                first_useful_received_session_ms: None,
+                first_useful_kind: None,
+                unfinished_code_block: false,
+                terminal_session_ms: Some(session_started_at.elapsed().as_millis() as u64),
+                connection_reused: None,
+            };
+            (outcome, measurements)
+        }
     };
     finalize_attempt(
         &app,
@@ -4375,6 +5354,7 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
         operation_id,
         outcome,
         send_failed,
+        measurements,
         sink,
     );
 }

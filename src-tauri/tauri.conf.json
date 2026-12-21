@@ -2,12 +2,15 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Interview Monk",
   "version": "0.1.0",
-  "identifier": "com.ej-anthony_anup.interview_monk",
+  "identifier": "com.ej-anthony-anup.interview-monk",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist"
+    "frontendDist": "../dist",
+    "windows": {
+      "staticVCRuntime": true
+    }
   },
   "app": {
     "windows": [
@@ -50,6 +53,15 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller"
+      },
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "./windows/installer-hooks.nsh"
+      }
+    }
   }
 }

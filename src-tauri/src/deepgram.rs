@@ -43,6 +43,19 @@ pub struct TurnInfo {
     pub event: TurnEvent,
     pub transcript: String,
     pub trigger: Option<String>,
+    pub last_word_end_sec: Option<f64>,
+}
+
+fn parse_optional_seconds(value: &Value) -> Option<f64> {
+    if let Some(number) = value.as_f64() {
+        return number.is_finite().then_some(number);
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(number) = text.trim().parse::<f64>() {
+            return number.is_finite().then_some(number);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,12 +231,22 @@ pub fn parse_server_message(text: &str) -> ParsedServerMessage {
             .get("trigger")
             .and_then(Value::as_str)
             .map(|entry| entry.trim().to_ascii_lowercase());
+        let last_word_end_sec = value
+            .get("words")
+            .and_then(Value::as_array)
+            .and_then(|words| {
+                words
+                    .iter()
+                    .rev()
+                    .find_map(|word| word.get("end").and_then(parse_optional_seconds))
+            });
         return ParsedServerMessage::TurnInfo(TurnInfo {
             sequence_id,
             turn_index,
             event,
             transcript,
             trigger,
+            last_word_end_sec,
         });
     }
     match message_type {
@@ -316,4 +339,22 @@ pub fn is_retryable(failure: &DeepgramFailure) -> bool {
 
 pub fn failure_kind(failure: &DeepgramFailure) -> FailureKind {
     failure.kind
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+
+    #[test]
+    fn parses_finalized_transcript() {
+        let message = r#"{"type":"TurnInfo","event":"EndOfTurn","turn_index":4,"sequence_id":11,"transcript":"Hello there","trigger":"model"}"#;
+        match parse_server_message(message) {
+            ParsedServerMessage::TurnInfo(turn) => {
+                assert_eq!(turn.event, TurnEvent::EndOfTurn);
+                assert_eq!(turn.turn_index, 4);
+                assert_eq!(turn.transcript, "Hello there");
+            }
+            _ => panic!("Expected a finalized turn"),
+        }
+    }
 }

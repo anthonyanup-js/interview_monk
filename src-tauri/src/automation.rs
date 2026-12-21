@@ -8,6 +8,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, Duration};
 use zeroize::Zeroizing;
 
+use crate::catalog::AnswerProvider;
 use crate::decisions::{self, DecisionErrorKind};
 use crate::detection::{
     self, AutoThreading, DetectionAction, DetectionBuildError, DetectionThresholds, DetectorMode,
@@ -15,9 +16,10 @@ use crate::detection::{
     ReferenceSelection,
 };
 use crate::listening::{
-    self, add_draft_full, emit_session_listening, send_force_end_signal, ListeningState,
-    ListeningStateKind, SpeechDraftOrigin,
+    self, add_draft_full, emit_session_listening, send_force_end_signal, DraftTiming,
+    ListeningState, ListeningStateKind, SpeechDraftOrigin,
 };
+use crate::metrics::{self, AutoGroupTiming, DispatchTimingInput};
 use crate::session::{
     self, bump_revision, lock_store, AnswerSink, DispatchInput, PreparedQuestion, Session,
 };
@@ -96,6 +98,7 @@ pub struct AutoDispatchSpec {
     pub group_revision: u64,
     pub automation_generation: u64,
     pub context_epoch: u64,
+    pub timing: DispatchTimingInput,
 }
 
 #[derive(Clone, Debug)]
@@ -235,6 +238,7 @@ pub struct AutomationState {
     pub next_reservation_seq: u64,
     pub last_hold_reason: Option<String>,
     pub last_decision_fingerprint: Option<String>,
+    pub group_timing: AutoGroupTiming,
 }
 
 impl AutomationState {
@@ -277,6 +281,8 @@ pub enum AutomationEffect {
         key: String,
         profile_key: String,
         credential_revision: u64,
+        decision_provider: AnswerProvider,
+        decision_operation_id: u64,
         request: GoogleDecisionRequest,
         thresholds: DetectionThresholds,
         cancel_rx: watch::Receiver<bool>,
@@ -395,6 +401,13 @@ fn emit_session(app: &AppHandle, session_id: u64) {
     listening::emit_session_listening(app, session_id);
 }
 
+fn decision_credential_revision(session: &Session) -> u64 {
+    match session.provider {
+        AnswerProvider::OpenRouter => session.credential_revision,
+        AnswerProvider::Gemini => session.gemini_credential_revision,
+    }
+}
+
 fn run_effects_impl(app: &AppHandle, effects: Vec<AutomationEffect>) {
     for effect in effects {
         match effect {
@@ -406,6 +419,8 @@ fn run_effects_impl(app: &AppHandle, effects: Vec<AutomationEffect>) {
                 key,
                 profile_key,
                 credential_revision,
+                decision_provider,
+                decision_operation_id,
                 request,
                 thresholds,
                 cancel_rx,
@@ -413,8 +428,9 @@ fn run_effects_impl(app: &AppHandle, effects: Vec<AutomationEffect>) {
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let app_id = app_handle.state::<AppState>().app_id.clone();
+                    let credential_service = decision_provider.credential_service();
                     let key_result = tauri::async_runtime::spawn_blocking(move || {
-                        vault::read_secret(&app_id, &profile_key, CredentialService::Gemini)
+                        vault::read_secret(&app_id, &profile_key, credential_service)
                     })
                     .await;
                     let api_key: Zeroizing<String> = match key_result {
@@ -429,7 +445,7 @@ fn run_effects_impl(app: &AppHandle, effects: Vec<AutomationEffect>) {
                                 key,
                                 DecisionTaskResult::Failed {
                                     hold_kind: HoldKind::DetectionUnavailable,
-                                    reason: "The saved Gemini key could not be read for Google Decisions. Held for review; send manually, edit, or switch to Local only."
+                                    reason: "The saved provider key could not be read for Decisions. Held for review; send manually."
                                         .to_string(),
                                 },
                             );
@@ -437,18 +453,87 @@ fn run_effects_impl(app: &AppHandle, effects: Vec<AutomationEffect>) {
                         }
                     };
                     let mut cancel_rx = cancel_rx;
+                    let decision_model = request.model.clone();
+                    {
+                        let state = app_handle.state::<AppState>();
+                        let mut store = lock_store(state.inner());
+                        if let Some(session) = store.active.as_mut() {
+                            if session.id == session_id && !*cancel_rx.borrow() {
+                                metrics::note_decision_http_started(
+                                    session,
+                                    decision_operation_id,
+                                    key.as_str(),
+                                    decision_model.as_str(),
+                                );
+                                if let Some(entry) = metrics::decision_timing(session, key.as_str()) {
+                                    let group_timing = &mut session.listening.automation.group_timing;
+                                    if group_timing.group_id == group_id
+                                        && group_timing.revision == group_revision
+                                    {
+                                        group_timing.decision_start_ms = entry.started_ms;
+                                        group_timing.decision_ready_ms = None;
+                                        group_timing.decision_requests = entry.requests;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let result = decisions::request_decision(
+                        decision_provider,
                         &request.body,
                         &api_key,
                         &mut cancel_rx,
                     )
                     .await;
+                    let decision_usage = result
+                        .as_ref()
+                        .ok()
+                        .and_then(metrics::parse_decision_usage);
+                    let was_cancelled = matches!(
+                        &result,
+                        Err(error) if error.kind == DecisionErrorKind::Cancelled
+                    );
+                    if was_cancelled {
+                        let state = app_handle.state::<AppState>();
+                        let mut store = lock_store(state.inner());
+                        if let Some(session) = store.active.as_mut() {
+                            if session.id == session_id {
+                                metrics::forget_pending_decision_call(
+                                    session,
+                                    decision_operation_id,
+                                );
+                            }
+                        }
+                    } else {
+                        let state = app_handle.state::<AppState>();
+                        let mut store = lock_store(state.inner());
+                        if let Some(session) = store.active.as_mut() {
+                            if session.id == session_id {
+                                metrics::note_decision_http_result(
+                                    session,
+                                    decision_operation_id,
+                                    key.as_str(),
+                                    decision_usage.as_ref(),
+                                );
+                                if let Some(entry) = metrics::decision_timing(session, key.as_str()) {
+                                    let group_timing = &mut session.listening.automation.group_timing;
+                                    if group_timing.group_id == group_id
+                                        && group_timing.revision == group_revision
+                                    {
+                                        group_timing.decision_start_ms = entry.started_ms;
+                                        group_timing.decision_ready_ms = entry.ready_ms;
+                                        group_timing.decision_requests = entry.requests;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let outcome = match result {
                         Ok(value) => match detection::validate_google_decision(&value, &request) {
                             Ok(decision) => DecisionTaskResult::Decision(decision),
                             Err(_) => DecisionTaskResult::Failed {
                                 hold_kind: HoldKind::DetectionUnavailable,
-                                reason: "Google Decisions returned an invalid classification. Held for review; send manually, edit, or switch to Local only."
+                                reason: "The Decisions API returned an invalid classification. Held for review; send the draft manually or retry listening."
                                     .to_string(),
                             },
                         },
@@ -456,16 +541,17 @@ fn run_effects_impl(app: &AppHandle, effects: Vec<AutomationEffect>) {
                             DecisionErrorKind::Cancelled => return,
                             kind => {
                                 let reason = match kind {
-                                    DecisionErrorKind::BadCredentials => "Google Decisions rejected the saved Gemini key. Held for review; send manually, edit, or switch to Local only after fixing the key in setup.",
-                                    DecisionErrorKind::MissingAccess => "This Gemini key does not have access to Google Decisions. Held for review; send manually, edit, or switch to Local only.",
-                                    DecisionErrorKind::PaymentRequired => "The Gemini account has a billing or quota problem for Google Decisions. Held for review; send manually, edit, or switch to Local only.",
-                                    DecisionErrorKind::RateLimited => "Google Decisions rate-limited the request. Held for review; send manually, edit, or switch to Local only.",
-                                    DecisionErrorKind::Rejected => "Google Decisions rejected the classification request. Held for review; send manually, edit, or switch to Local only.",
-                                    DecisionErrorKind::Timeout => "Google Decisions timed out. Held for review; send manually, edit, or switch to Local only.",
-                                    DecisionErrorKind::Network => "Google Decisions could not be reached. Held for review; send manually, edit, or switch to Local only.",
-                                    DecisionErrorKind::ProviderUnavailable => "Google Decisions is temporarily unavailable. Held for review; send manually, edit, or switch to Local only.",
-                                    DecisionErrorKind::InvalidResponse => "Google Decisions returned an invalid response. Held for review; send manually, edit, or switch to Local only.",
-                                    DecisionErrorKind::Internal => "Google Decisions could not be started. Held for review; send manually, edit, or switch to Local only.",
+                                    DecisionErrorKind::Cancelled => return,
+                                    DecisionErrorKind::BadCredentials => "The Decisions API rejected the saved answer-provider key. Held for review; send the draft manually or fix the key in setup and retry listening.",
+                                    DecisionErrorKind::MissingAccess => "The saved answer-provider key does not have access to the Decisions API. Held for review; send the draft manually or use a key with access.",
+                                    DecisionErrorKind::PaymentRequired => "The answer provider account has a billing or quota problem for the Decisions API. Held for review; send the draft manually.",
+                                    DecisionErrorKind::RateLimited => "The Decisions API rate-limited the request. Held for review; send the draft manually or retry listening later.",
+                                    DecisionErrorKind::Rejected => "The Decisions API rejected the classification request. Held for review; send the draft manually.",
+                                    DecisionErrorKind::Timeout => "The Decisions API timed out. Held for review; send the draft manually or retry listening.",
+                                    DecisionErrorKind::Network => "The Decisions API could not be reached. Held for review; send the draft manually or retry listening.",
+                                    DecisionErrorKind::ProviderUnavailable => "The Decisions API is temporarily unavailable. Held for review; send the draft manually or retry listening.",
+                                    DecisionErrorKind::InvalidResponse => "The Decisions API returned an invalid response. Held for review; send the draft manually.",
+                                    DecisionErrorKind::Internal => "The Decisions API could not be started. Held for review; send the draft manually.",
                                 };
                                 DecisionTaskResult::Failed {
                                     hold_kind: HoldKind::DetectionUnavailable,
@@ -572,9 +658,46 @@ fn add_auto_review_draft(
     merge_preview: Option<String>,
     route: Option<AutoRoute>,
 ) -> Option<String> {
+    add_auto_review_draft_with_timing(
+        session,
+        text,
+        origin,
+        gap,
+        hold_kind,
+        reason,
+        reference_candidates,
+        merge_target_question_id,
+        merge_preview,
+        route,
+        None,
+    )
+}
+
+fn add_auto_review_draft_with_timing(
+    session: &mut Session,
+    text: &str,
+    origin: SpeechDraftOrigin,
+    gap: bool,
+    hold_kind: HoldKind,
+    reason: String,
+    reference_candidates: Vec<QuestionReference>,
+    merge_target_question_id: Option<String>,
+    merge_preview: Option<String>,
+    route: Option<AutoRoute>,
+    dispatch_timing: Option<&DispatchTimingInput>,
+) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    let timeout_hold = matches!(hold_kind, HoldKind::IncompleteTimeout)
+        || reason.to_ascii_lowercase().contains("timed out")
+        || reason.contains("did not finish within 900 ms");
+    let mut timing_snapshot = dispatch_timing
+        .map(AutoGroupTiming::from_dispatch)
+        .unwrap_or_else(|| session.listening.automation.group_timing.clone());
+    if let Some(route_value) = route {
+        timing_snapshot.route = Some(route_value.as_str().to_string());
     }
     session.listening.automation.last_hold_reason = Some(reason.clone());
     let draft_id = add_draft_full(
@@ -592,6 +715,25 @@ fn add_auto_review_draft(
         route.map(|value| value.as_str().to_string()),
     );
     if draft_id.is_some() {
+        if let Some(draft) = session.listening.drafts.last_mut() {
+            draft.timing = DraftTiming {
+                finalized_ms: timing_snapshot.finalized_ms,
+                last_word_end_ms: timing_snapshot.last_word_end_ms,
+            };
+        }
+        session.metrics.reliability.held_drafts = session
+            .metrics
+            .reliability
+            .held_drafts
+            .saturating_add(1);
+        if timeout_hold {
+            session.metrics.reliability.timeouts = session
+                .metrics
+                .reliability
+                .timeouts
+                .saturating_add(1);
+        }
+        let _ = metrics::record_held_turn(session, hold_kind, timeout_hold, &timing_snapshot);
         bump_revision(session);
     }
     draft_id
@@ -609,7 +751,35 @@ fn action_to_review_draft(
     merge_preview: Option<String>,
     route: Option<AutoRoute>,
 ) -> Option<String> {
-    add_auto_review_draft(
+    action_to_review_draft_with_timing(
+        session,
+        text,
+        origin,
+        gap,
+        reason,
+        hold_kind,
+        reference_candidates,
+        merge_target_question_id,
+        merge_preview,
+        route,
+        None,
+    )
+}
+
+fn action_to_review_draft_with_timing(
+    session: &mut Session,
+    text: &str,
+    origin: SpeechDraftOrigin,
+    gap: bool,
+    reason: String,
+    hold_kind: HoldKind,
+    reference_candidates: Vec<QuestionReference>,
+    merge_target_question_id: Option<String>,
+    merge_preview: Option<String>,
+    route: Option<AutoRoute>,
+    dispatch_timing: Option<&DispatchTimingInput>,
+) -> Option<String> {
+    add_auto_review_draft_with_timing(
         session,
         text,
         origin,
@@ -620,6 +790,7 @@ fn action_to_review_draft(
         merge_target_question_id,
         merge_preview,
         route,
+        dispatch_timing,
     )
 }
 
@@ -771,6 +942,8 @@ fn evaluate_and_apply_ready(
             current
         }
     };
+    session.listening.automation.group_timing.route = Some(route.as_str().to_string());
+    session.listening.automation.group_timing.provisional_reused = eager_identical;
     match action {
         DetectionAction::Eligible { fast_match, threading } => {
             let settings = session.listening.detector.clone();
@@ -789,6 +962,8 @@ fn evaluate_and_apply_ready(
             } else {
                 detection::STANDARD_GUARD_MS
             };
+            session.listening.automation.group_timing.guard_ms = Some(guard_ms);
+            session.listening.automation.group_timing.guard_end_ms = None;
             let session_id = session.id;
             let (group_revision, key) = {
                 let automation = &mut session.listening.automation;
@@ -873,7 +1048,7 @@ fn build_local_provisional(
         group.turn_keys().as_slice(),
         group.revision,
         settings,
-        session.gemini_credential_revision,
+        decision_credential_revision(session),
         digest.as_str(),
     );
     let route = match mode {
@@ -904,30 +1079,32 @@ fn build_local_provisional(
 }
 
 fn start_google_request(
-    session: &Session,
+    session: &mut Session,
     group: &SpeechGroup,
     request: GoogleDecisionRequest,
     mode: DetectorMode,
     effects: &mut Vec<AutomationEffect>,
 ) -> ProvisionalDecision {
-    let settings = &session.listening.detector;
+    let settings = session.listening.detector.clone();
     let thresholds = DetectionThresholds::for_model(settings.model.as_str());
     let route = match mode {
         DetectorMode::GoogleDecisions => AutoRoute::Google,
         _ => AutoRoute::HybridGoogle,
     };
     let _ = route;
+    let credential_revision = decision_credential_revision(session);
     let key = detection::decision_key(
         session.id,
         group.connection_generation,
         group.automation_generation,
         group.turn_keys().as_slice(),
         group.revision,
-        settings,
-        session.gemini_credential_revision,
+        &settings,
+        credential_revision,
         request.digest.as_str(),
     );
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let decision_operation_id = metrics::allocate_decision_operation_id(session);
     let provisional = ProvisionalDecision {
         key: key.clone(),
         group_id: group.id,
@@ -943,7 +1120,9 @@ fn start_google_request(
         automation_generation: group.automation_generation,
         key,
         profile_key: session.profile_key.clone(),
-        credential_revision: session.gemini_credential_revision,
+        credential_revision,
+        decision_provider: session.provider,
+        decision_operation_id,
         request,
         thresholds,
         cancel_rx,
@@ -981,6 +1160,11 @@ pub fn on_start_of_turn(
         // eligible; leave it untouched only while no live turn replaced it.
         return (false, effects);
     }
+    session.metrics.reliability.eligible_turns = session
+        .metrics
+        .reliability
+        .eligible_turns
+        .saturating_add(1);
     let generation = session.listening.automation.generation;
     let session_id = session.id;
     let joining_existing = session
@@ -1016,7 +1200,20 @@ pub fn on_start_of_turn(
                 0
             }
         };
-        let _ = new_group_rev;
+        let group_info = session
+            .listening
+            .automation
+            .group
+            .as_ref()
+            .map(|group| (group.id, group.turn_keys()));
+        if let Some((group_id_current, turn_keys)) = group_info {
+            session.listening.automation.group_timing = AutoGroupTiming {
+                group_id: group_id_current,
+                revision: new_group_rev,
+                turn_keys,
+                ..AutoGroupTiming::default()
+            };
+        }
         let _ = session_id;
         return (true, effects);
     }
@@ -1047,6 +1244,13 @@ pub fn on_start_of_turn(
         eager_key: None,
         resumed_since_eager: false,
     });
+    session.listening.automation.group_timing = AutoGroupTiming {
+        group_id,
+        revision: 1,
+        turn_keys: vec![(connection_generation, turn_index)],
+        guard_ms: Some(detection::STANDARD_GUARD_MS),
+        ..AutoGroupTiming::default()
+    };
     (true, effects)
 }
 
@@ -1137,7 +1341,7 @@ pub fn on_eager(
                 ) {
                     Ok(request) => {
                         let provisional = start_google_request(
-                            &*session,
+                            session,
                             &group_snapshot,
                             request,
                             route_mode,
@@ -1154,7 +1358,7 @@ pub fn on_eager(
                                 group_snapshot.turn_keys().as_slice(),
                                 group_snapshot.revision,
                                 &settings,
-                                session.gemini_credential_revision,
+                                decision_credential_revision(session),
                                 format!(
                                     "{}:{}",
                                     detection::local_input_digest(
@@ -1188,7 +1392,7 @@ pub fn on_eager(
                                 group_snapshot.turn_keys().as_slice(),
                                 group_snapshot.revision,
                                 &settings,
-                                session.gemini_credential_revision,
+                                decision_credential_revision(session),
                                 reason.as_str(),
                             ),
                             group_id: group_snapshot.id,
@@ -1215,7 +1419,7 @@ pub fn on_eager(
             ) {
                 Ok(request) => {
                     let provisional = start_google_request(
-                        &*session,
+                        session,
                         &group_snapshot,
                         request,
                         route_mode,
@@ -1232,7 +1436,7 @@ pub fn on_eager(
                             group_snapshot.turn_keys().as_slice(),
                             group_snapshot.revision,
                             &settings,
-                            session.gemini_credential_revision,
+                            decision_credential_revision(session),
                             format!(
                                 "{}:{}",
                                 detection::local_input_digest(
@@ -1266,7 +1470,7 @@ pub fn on_eager(
                             group_snapshot.turn_keys().as_slice(),
                             group_snapshot.revision,
                             &settings,
-                            session.gemini_credential_revision,
+                            decision_credential_revision(session),
                             reason.as_str(),
                         ),
                         group_id: group_snapshot.id,
@@ -1398,6 +1602,20 @@ pub fn on_finalized_turn(
     let Some(group_snapshot) = session.listening.automation.group.as_ref().cloned() else {
         return effects;
     };
+    let group_turn_keys = group_snapshot.turn_keys();
+    let (finalized_ms, last_word_end_ms) =
+        metrics::speech_timing_for_turn_keys(session, group_turn_keys.as_slice());
+    let now_ms = metrics::session_now_ms(session);
+    {
+        let group_timing = &mut session.listening.automation.group_timing;
+        group_timing.group_id = group_snapshot.id;
+        group_timing.revision = group_snapshot.revision;
+        group_timing.turn_keys = group_turn_keys;
+        group_timing.finalized_ms = finalized_ms.or(Some(now_ms));
+        group_timing.last_word_end_ms = last_word_end_ms;
+        group_timing.guard_ms = Some(detection::STANDARD_GUARD_MS);
+        group_timing.guard_end_ms = None;
+    }
     if !auto_send || !listening_active || session.listening.gap {
         let text = group_snapshot.full_text();
         let reason = if !auto_send {
@@ -1443,6 +1661,14 @@ pub fn on_finalized_turn(
         }
         DetectorMode::GoogleDecisions => AutoRoute::Google,
     };
+    session.listening.automation.group_timing.route = Some(route.as_str().to_string());
+    if !route_is_google {
+        let finalized_ms = session.listening.automation.group_timing.finalized_ms;
+        let group_timing = &mut session.listening.automation.group_timing;
+        group_timing.decision_start_ms = finalized_ms;
+        group_timing.decision_ready_ms = finalized_ms;
+        group_timing.decision_requests = 0;
+    }
     let existing = session.listening.automation.provisional.clone();
     let eager_identical = existing
         .as_ref()
@@ -1459,7 +1685,7 @@ pub fn on_finalized_turn(
             group_snapshot.turn_keys().as_slice(),
             group_snapshot.revision,
             &settings,
-            session.gemini_credential_revision,
+            decision_credential_revision(session),
             digest.as_str(),
         );
         let reused = existing
@@ -1521,7 +1747,7 @@ pub fn on_finalized_turn(
                     group_snapshot.turn_keys().as_slice(),
                     group_snapshot.revision,
                     &settings,
-                    session.gemini_credential_revision,
+                    decision_credential_revision(session),
                     format!(
                         "{}:{}",
                         detection::local_input_digest(
@@ -1595,7 +1821,7 @@ pub fn on_finalized_turn(
                 group_snapshot.turn_keys().as_slice(),
                 group_snapshot.revision,
                 &settings,
-                session.gemini_credential_revision,
+                decision_credential_revision(session),
                 request.digest.as_str(),
             );
             let reused = existing.filter(|value| {
@@ -1756,6 +1982,44 @@ fn existing_route_for_mode(mode: DetectorMode) -> AutoRoute {
         DetectorMode::LocalOnly => AutoRoute::LocalRules,
         DetectorMode::Hybrid => AutoRoute::HybridGoogle,
         DetectorMode::GoogleDecisions => AutoRoute::Google,
+    }
+}
+
+fn dispatch_timing_from_state(
+    session: &Session,
+    key: &str,
+    route: AutoRoute,
+    provisional_reused: bool,
+) -> DispatchTimingInput {
+    let group = &session.listening.automation.group_timing;
+    let decision = metrics::decision_timing(session, key);
+    let local_route = matches!(
+        route,
+        AutoRoute::LocalFast | AutoRoute::LocalRules | AutoRoute::HybridLocal
+    );
+    let decision_start_ms = decision
+        .as_ref()
+        .and_then(|entry| entry.started_ms)
+        .or(if local_route { group.finalized_ms } else { None });
+    let decision_ready_ms = decision
+        .as_ref()
+        .and_then(|entry| entry.ready_ms)
+        .or(if local_route { group.finalized_ms } else { None });
+    let decision_requests = decision.as_ref().map(|entry| entry.requests).unwrap_or(0);
+    DispatchTimingInput {
+        finalized_transcript_ms: group.finalized_ms,
+        last_word_end_ms: group.last_word_end_ms,
+        decision_start_ms,
+        decision_ready_ms,
+        guard_end_ms: group.guard_end_ms,
+        guard_ms: group.guard_ms,
+        queue_enter_ms: group.queue_enter_ms,
+        queue_exit_ms: group.queue_exit_ms,
+        route: Some(route.as_str().to_string()),
+        provisional_reused,
+        decision_requests,
+        input_type: "text".to_string(),
+        queued: group.queue_enter_ms.is_some(),
     }
 }
 
@@ -2101,6 +2365,8 @@ fn on_timer(
                 if let Some(group) = session.listening.automation.group.as_mut() {
                     group.guard_elapsed = true;
                 }
+                session.listening.automation.group_timing.guard_end_ms =
+                    Some(metrics::session_now_ms(session));
                 let is_eligible_action = session
                     .listening
                     .automation
@@ -2185,7 +2451,7 @@ fn on_timer(
                     text.as_str(),
                     SpeechDraftOrigin::FinalTurn,
                     gap,
-                    "Google Decisions did not finish within 900 ms. Held for review; send manually, edit, or switch to Local only."
+                    "The Decisions API did not finish within 900 ms. Held for review; send the draft manually."
                         .to_string(),
                     HoldKind::DetectionUnavailable,
                     Vec::new(),
@@ -2362,7 +2628,20 @@ fn execute_automatic_dispatch(
             );
             emit_changed = true;
         } else {
-            let spec = AutoDispatchSpec {
+            let provisional_reused = session
+                .listening
+                .automation
+                .provisional
+                .as_ref()
+                .map(|provisional| provisional.from_eager)
+                .unwrap_or(false);
+            let timing = dispatch_timing_from_state(
+                session,
+                key.as_str(),
+                route,
+                provisional_reused,
+            );
+            let mut spec = AutoDispatchSpec {
                 text: text.clone(),
                 turn_keys: turn_keys.clone(),
                 threading: threading.clone(),
@@ -2371,11 +2650,14 @@ fn execute_automatic_dispatch(
                 group_revision: turn_route,
                 automation_generation,
                 context_epoch: session.manual_context_epoch,
+                timing,
             };
             clear_group_and_provisional(&mut session.listening.automation);
             session.listening.touch();
             if session.active_answer.is_some() {
                 if session.listening.automation.queued.is_none() {
+                    spec.timing.queue_enter_ms = Some(metrics::session_now_ms(session));
+                    spec.timing.queued = true;
                     let next_seq = session.listening.automation.next_queued_seq.wrapping_add(1).max(1);
                     session.listening.automation.next_queued_seq = next_seq;
                     let queued = QueuedAutomatic {
@@ -2420,6 +2702,8 @@ fn execute_automatic_dispatch(
                     automatic: true,
                     base_revision: None,
                     submission_id: None,
+                    timing: spec.timing.clone(),
+                    screenshot_revision: None,
                 };
                 match session::prepare_dispatch_locked(session, session_id, input, sink.clone()) {
                     Ok(prepared_question) if prepared_question.outcome.status == session::SendStatus::Accepted => {
@@ -2493,6 +2777,9 @@ pub fn after_answer_finished(app: &AppHandle, session_id: u64) {
         let Some(queued) = session.listening.automation.queued.take() else {
             return;
         };
+        let mut queued_timing = queued.spec.timing.clone();
+        queued_timing.queue_exit_ms = Some(metrics::session_now_ms(session));
+        queued_timing.queued = true;
         session.listening.touch();
         bump_revision(session);
         let auto_ok = session.listening.automation.auto_send
@@ -2502,7 +2789,7 @@ pub fn after_answer_finished(app: &AppHandle, session_id: u64) {
             && !session.listening.manual_mode
             && session.listening.automation.generation == queued.spec.automation_generation;
         if !auto_ok {
-            action_to_review_draft(
+            action_to_review_draft_with_timing(
                 session,
                 queued.spec.text.as_str(),
                 SpeechDraftOrigin::FinalTurn,
@@ -2514,10 +2801,11 @@ pub fn after_answer_finished(app: &AppHandle, session_id: u64) {
                 None,
                 None,
                 Some(queued.spec.route),
+                Some(&queued_timing),
             );
             emit_changed = true;
         } else if session.manual_context_epoch != queued.spec.context_epoch {
-            action_to_review_draft(
+            action_to_review_draft_with_timing(
                 session,
                 queued.spec.text.as_str(),
                 SpeechDraftOrigin::FinalTurn,
@@ -2529,10 +2817,11 @@ pub fn after_answer_finished(app: &AppHandle, session_id: u64) {
                 None,
                 None,
                 Some(queued.spec.route),
+                Some(&queued_timing),
             );
             emit_changed = true;
         } else if let Some((reason, hold_kind)) = detection::check_auto_evidence(session, queued.spec.text.as_str()) {
-            action_to_review_draft(
+            action_to_review_draft_with_timing(
                 session,
                 queued.spec.text.as_str(),
                 SpeechDraftOrigin::FinalTurn,
@@ -2543,6 +2832,7 @@ pub fn after_answer_finished(app: &AppHandle, session_id: u64) {
                 None,
                 None,
                 Some(queued.spec.route),
+                Some(&queued_timing),
             );
             emit_changed = true;
         } else {
@@ -2562,6 +2852,8 @@ pub fn after_answer_finished(app: &AppHandle, session_id: u64) {
                 automatic: true,
                 base_revision: None,
                 submission_id: None,
+                timing: queued_timing.clone(),
+                screenshot_revision: None,
             };
             match session::prepare_dispatch_locked(session, session_id, input, sink.clone()) {
                 Ok(prepared_question) if prepared_question.outcome.status == session::SendStatus::Accepted => {
@@ -2573,7 +2865,7 @@ pub fn after_answer_finished(app: &AppHandle, session_id: u64) {
                         .message
                         .clone()
                         .unwrap_or_else(|| "This queued question needs review before it can be sent.".to_string());
-                    action_to_review_draft(
+                    action_to_review_draft_with_timing(
                         session,
                         queued.spec.text.as_str(),
                         SpeechDraftOrigin::FinalTurn,
@@ -2584,11 +2876,12 @@ pub fn after_answer_finished(app: &AppHandle, session_id: u64) {
                         None,
                         None,
                         Some(queued.spec.route),
+                        Some(&queued_timing),
                     );
                     emit_changed = true;
                 }
                 Err(reason) => {
-                    action_to_review_draft(
+                    action_to_review_draft_with_timing(
                         session,
                         queued.spec.text.as_str(),
                         SpeechDraftOrigin::FinalTurn,
@@ -2599,6 +2892,7 @@ pub fn after_answer_finished(app: &AppHandle, session_id: u64) {
                         None,
                         None,
                         Some(queued.spec.route),
+                        Some(&queued_timing),
                     );
                     emit_changed = true;
                 }
@@ -2623,7 +2917,10 @@ pub fn invalidate_pending(session: &mut Session, reason: &str) {
         (automation.group.take(), automation.queued.take())
     };
     if let Some(queued) = taken_queued {
-        add_auto_review_draft(
+        let mut queued_timing = queued.spec.timing.clone();
+        queued_timing.queue_exit_ms = Some(metrics::session_now_ms(session));
+        queued_timing.queued = true;
+        add_auto_review_draft_with_timing(
             session,
             queued.spec.text.as_str(),
             SpeechDraftOrigin::FinalTurn,
@@ -2634,6 +2931,7 @@ pub fn invalidate_pending(session: &mut Session, reason: &str) {
             None,
             None,
             Some(queued.spec.route),
+            Some(&queued_timing),
         );
     }
     if let Some(group) = taken_group {
@@ -2741,7 +3039,10 @@ pub fn preserve_on_stop(
     };
     let had_queued = taken_queued.is_some();
     if let Some(queued) = taken_queued {
-        add_auto_review_draft(
+        let mut queued_timing = queued.spec.timing.clone();
+        queued_timing.queue_exit_ms = Some(metrics::session_now_ms(session));
+        queued_timing.queued = true;
+        add_auto_review_draft_with_timing(
             session,
             queued.spec.text.as_str(),
             origin,
@@ -2752,6 +3053,7 @@ pub fn preserve_on_stop(
             None,
             None,
             Some(queued.spec.route),
+            Some(&queued_timing),
         );
     }
     let group_text = had_group.as_ref().map(|group| group.full_text()).unwrap_or_default();
@@ -2841,7 +3143,10 @@ pub fn start_manual_reservation(
         )
     };
     if let Some(queued) = taken_queued {
-        add_auto_review_draft(
+        let mut queued_timing = queued.spec.timing.clone();
+        queued_timing.queue_exit_ms = Some(metrics::session_now_ms(session));
+        queued_timing.queued = true;
+        add_auto_review_draft_with_timing(
             session,
             queued.spec.text.as_str(),
             SpeechDraftOrigin::FinalTurn,
@@ -2853,6 +3158,7 @@ pub fn start_manual_reservation(
             None,
             None,
             Some(queued.spec.route),
+            Some(&queued_timing),
         );
     }
     if let Some(group) = taken_group {
@@ -2880,7 +3186,7 @@ pub fn start_manual_reservation(
             );
         }
     }
-    let next_id = {
+    let (next_id, rx) = {
         let (tx, rx) = oneshot::channel();
         session.listening.automation.manual_reservation = Some(ManualReservation {
             id: next_seq,
@@ -3173,4 +3479,58 @@ pub fn ensure_automation_snapshot_ready(_session: &Session) {}
 
 pub fn build_automation_effects_noop() -> Vec<AutomationEffect> {
     Vec::new()
+}
+
+/// Submit finalized speech in arrival order. Keep pending text visible in the
+/// session until the answer request has been accepted.
+pub fn dispatch_transcripts(app: &AppHandle, session_id: u64) {
+    let state = app.state::<AppState>();
+    loop {
+        let mut prepared = None;
+        let mut changed = false;
+        {
+            let mut store = lock_store(state.inner());
+            let Some(session) = store.active.as_mut().filter(|s| s.id == session_id) else { return; };
+            let Some(draft) = session.listening.drafts.iter()
+                .find(|d| d.detected_route.as_deref() == Some("final_transcript") && !d.held)
+                .cloned() else { return; };
+            if session.active_answer.is_some() {
+                session::retire_active_attempt(session, "Stopped when a new transcript was sent.");
+                bump_revision(session);
+            }
+            let sink = AnswerSink::events(app.clone());
+            let input = DispatchInput {
+                text: draft.text.clone(), speech_draft_id: Some(draft.id.clone()),
+                record_as_speech: true, reply_target: None, forced_reply_to_ids: None,
+                forced_new_topic: false, linked_code: None, allow_personal_in_problem_only: true,
+                automatic: true, base_revision: None, submission_id: None,
+                timing: DispatchTimingInput::for_text(), screenshot_revision: None,
+            };
+            match session::prepare_dispatch_locked(session, session_id, input, sink.clone()) {
+                Ok(question) if question.outcome.status == session::SendStatus::Accepted => {
+                    prepared = Some((question, sink));
+                }
+                result => {
+                    let reason = match result {
+                        Ok(question) => question.outcome.message.unwrap_or_else(|| "The transcript could not be sent.".to_string()),
+                        Err(reason) => reason,
+                    };
+                    if let Some(item) = session.listening.drafts.iter_mut().find(|d| d.id == draft.id) {
+                        item.held = true;
+                        item.held_reason = Some(reason);
+                        item.detected_route = None;
+                    }
+                    session.listening.touch();
+                    bump_revision(session);
+                    changed = true;
+                }
+            }
+        }
+        if changed { emit_session(app, session_id); continue; }
+        if let Some((question, sink)) = prepared {
+            let _ = session::finish_prepared(app, state.inner(), question, sink);
+            return;
+        }
+        return;
+    }
 }

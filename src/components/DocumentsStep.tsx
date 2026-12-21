@@ -62,8 +62,8 @@ export function DocumentsStep({
         Collect the résumé and job description separately. Paste text or choose a local TXT, text
         PDF, or DOCX file. Extraction happens locally in memory; original file bytes are released,
         and scripts, macros, external relationships, and remote resources are ignored. Both
-        reviewed texts are required for the session, and the complete texts are pinned in RAM as
-        permanent context (still omitted from requests in Problem only).
+        reviewed texts are required for the session. After review, local summaries are created for
+        each answer and the originals stay in RAM for source references.
       </p>
 
       <div className="document-grid">

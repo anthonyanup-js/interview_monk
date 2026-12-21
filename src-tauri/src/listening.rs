@@ -19,6 +19,7 @@ use crate::deepgram::{self, DeepgramFailure, FailureKind, TurnEvent, TurnInfo};
 use crate::detection::{DetectorMode, DetectorSettings, HoldKind, QuestionReference};
 use crate::glossary::{self, GlossarySuggestion};
 use crate::interview::TranscriptionLanguageConfig;
+use crate::metrics;
 use crate::session::{
     self, bump_revision, lock_store, session_mut, Session, SessionSnapshot, MAX_QUESTION_BYTES,
 };
@@ -50,6 +51,12 @@ pub enum SpeechDraftOrigin {
     Gap,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DraftTiming {
+    pub finalized_ms: Option<u64>,
+    pub last_word_end_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeechDraft {
@@ -67,6 +74,8 @@ pub struct SpeechDraft {
     pub merge_target_question_id: Option<String>,
     pub merge_preview: Option<String>,
     pub detected_route: Option<String>,
+    #[serde(skip)]
+    pub(crate) timing: DraftTiming,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -129,6 +138,19 @@ pub struct ListeningSnapshot {
     pub live_turn: Option<LiveSpeechTurn>,
     pub drafts: Vec<SpeechDraft>,
     pub automation: AutomationSnapshot,
+}
+
+impl ListeningSnapshot {
+    pub fn active_for_stop(&self) -> bool {
+        self.desired
+            || matches!(
+                self.state,
+                ListeningStateKind::Starting
+                    | ListeningStateKind::Listening
+                    | ListeningStateKind::Reconnecting
+                    | ListeningStateKind::Stopping
+            )
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -389,8 +411,19 @@ pub(crate) fn add_draft_full(
         merge_target_question_id,
         merge_preview,
         detected_route,
+        timing: DraftTiming::default(),
     });
     Some(draft_id)
+}
+
+pub(crate) fn draft_timing(session: &Session, draft_id: &str) -> DraftTiming {
+    session
+        .listening
+        .drafts
+        .iter()
+        .find(|draft| draft.id == draft_id)
+        .map(|draft| draft.timing)
+        .unwrap_or_default()
 }
 
 fn add_draft(
@@ -472,9 +505,21 @@ pub fn handle_turn_info(
             TurnEvent::EndOfTurn => {
                 let key = (connection_generation, turn.turn_index);
                 if session.listening.committed_turns.contains(&key) {
+                    session.metrics.reliability.duplicate_answers = session
+                        .metrics
+                        .reliability
+                        .duplicate_answers
+                        .saturating_add(1);
                     return;
                 }
                 session.listening.committed_turns.insert(key);
+                metrics::note_turn_info(
+                    session,
+                    connection_generation,
+                    turn.turn_index,
+                    turn.last_word_end_sec,
+                    true,
+                );
                 let had_live = session.listening.live_turn.take();
                 let mut interrupted = false;
                 if had_live
@@ -514,76 +559,28 @@ pub fn handle_turn_info(
                     session.listening.touch();
                     build_payload(session)
                 } else {
-                    let live_eligible = had_live
-                        .as_ref()
-                        .map(|live| {
-                            live.automation_eligible
-                                && live.connection_generation == connection_generation
-                                && live.turn_index == turn.turn_index
-                        })
-                        .unwrap_or(false);
                     let auto_active = session.listening.automation.auto_send
                         && session.listening.desired
                         && session.listening.kind == ListeningStateKind::Listening;
-                    let trigger_manual = turn
-                        .trigger
-                        .as_deref()
-                        .map(|value| value.eq_ignore_ascii_case("manual"))
-                        .unwrap_or(false);
-                    if auto_active
-                        && live_eligible
-                        && !trigger_manual
-                        && session
-                            .listening
-                            .automation
-                            .group
-                            .as_ref()
-                            .map(|group| {
-                                group
-                                    .turns
-                                    .last()
-                                    .map(|last| {
-                                        last.connection_generation == connection_generation
-                                            && last.turn_index == turn.turn_index
-                                    })
-                                    .unwrap_or(false)
-                            })
-                            .unwrap_or(false)
-                    {
-                        if crate::detection::is_non_speech(turn.transcript.as_str()) {
-                            session.listening.automation.cancel_provisional();
-                            session.listening.automation.provisional = None;
-                            session.listening.automation.group = None;
-                            session.listening.touch();
-                        } else {
-                            effects.extend(automation::on_finalized_turn(
-                                session,
-                                connection_generation,
-                                turn.turn_index,
-                                turn.transcript.as_str(),
-                                turn.trigger.as_deref(),
-                                false,
-                            ));
-                            session.listening.touch();
-                        }
-                    } else if auto_active
-                        && crate::detection::is_non_speech(turn.transcript.as_str())
-                    {
-                        session.listening.automation.cancel_provisional();
-                        session.listening.automation.provisional = None;
-                        session.listening.automation.group = None;
-                        session.listening.touch();
-                    } else {
-                        add_draft(
-                            session,
-                            turn.transcript.as_str(),
-                            SpeechDraftOrigin::FinalTurn,
-                            false,
-                            false,
+                    if auto_active {
+                        let created = add_draft_full(
+                            session, turn.transcript.as_str(), SpeechDraftOrigin::FinalTurn,
+                            false, session.listening.gap, true, None, None, Vec::new(),
+                            None, None, Some("final_transcript".to_string()),
                         );
-                        bump_revision(session);
-                        session.listening.touch();
+                        if created.is_some() {
+                            let (finalized_ms, last_word_end_ms) = metrics::speech_timing_for_turn_keys(
+                                session, &[(connection_generation, turn.turn_index)],
+                            );
+                            if let Some(draft) = session.listening.drafts.last_mut() {
+                                draft.timing = DraftTiming { finalized_ms, last_word_end_ms };
+                            }
+                        }
+                    } else {
+                        add_draft(session, turn.transcript.as_str(), SpeechDraftOrigin::FinalTurn, false, false);
                     }
+                    bump_revision(session);
+                    session.listening.touch();
                     build_payload(session)
                 }
             }
@@ -591,6 +588,13 @@ pub fn handle_turn_info(
             | TurnEvent::StartOfTurn
             | TurnEvent::EagerEndOfTurn
             | TurnEvent::TurnResumed => {
+                metrics::note_turn_info(
+                    session,
+                    connection_generation,
+                    turn.turn_index,
+                    turn.last_word_end_sec,
+                    false,
+                );
                 let previous_key = session
                     .listening
                     .live_turn
@@ -624,29 +628,8 @@ pub fn handle_turn_info(
                     session.listening.automation.provisional = None;
                     session.listening.automation.group = None;
                 }
-                let same_live = !replaced
-                    && previous_key == Some((connection_generation, turn.turn_index));
-                let previous_eligible = if same_live {
-                    session
-                        .listening
-                        .live_turn
-                        .as_ref()
-                        .map(|live| live.automation_eligible)
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-                let mut eligible = previous_eligible;
-                if turn.event == TurnEvent::StartOfTurn || (!same_live && turn.event == TurnEvent::Update) {
-                    let (start_eligible, start_effects) = automation::on_start_of_turn(
-                        session,
-                        connection_generation,
-                        turn.turn_index,
-                        turn.transcript.as_str(),
-                    );
-                    eligible = start_eligible;
-                    effects.extend(start_effects);
-                }
+                // Final transcripts are dispatched directly. No external decision model is called.
+                let eligible = false;
                 session.listening.live_turn = Some(LiveSpeechTurn {
                     connection_generation,
                     turn_index: turn.turn_index,
@@ -704,6 +687,7 @@ pub fn handle_turn_info(
     };
     emit_listening(app, payload);
     automation::run_effects(app, effects);
+    automation::dispatch_transcripts(app, session_id);
 }
 
 fn update_level(
@@ -787,6 +771,7 @@ fn mark_listening(
         session.listening.kind = ListeningStateKind::Listening;
         session.listening.error = None;
         session.listening.audio_level = 0.0;
+        metrics::note_listening_connection_started(session);
         session.listening.touch();
         build_payload(session)
     };
@@ -839,6 +824,7 @@ fn on_retry_scheduled(
                 }
             }
         }
+        metrics::note_listening_connection_ended(session);
         session.listening.kind = ListeningStateKind::Reconnecting;
         session.listening.audio_level = 0.0;
         session.listening.error = Some(ListeningErrorInfo {
@@ -940,6 +926,7 @@ fn finish_with_state(
             session.listening.selected_source_id = None;
             session.listening.selected_source = None;
         }
+        metrics::note_listening_connection_ended(session);
         session.listening.runtime = None;
         session.listening.kind = kind;
         session.listening.desired = false;
@@ -1080,11 +1067,11 @@ pub fn start_listening(
         session.listening.gap = false;
         session.listening.live_turn = None;
         session.listening.last_sequence_id = None;
-        session.listening.automation.auto_send = false;
         automation::invalidate_pending(
             session,
             "Listening restarted before this speech could be sent. Review, edit, or send manually.",
         );
+        session.listening.automation.auto_send = true;
         session.listening.touch();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (force_end_tx, force_end_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
@@ -1166,6 +1153,7 @@ pub async fn stop_listening_core(
                 .max(1);
             session.listening.audio_level = 0.0;
             session.listening.error = None;
+            metrics::note_listening_connection_ended(session);
             let runtime = session.listening.runtime.take();
             if let Some(runtime) = runtime.as_ref() {
                 runtime.audio_gate.store(false, Ordering::SeqCst);
@@ -1341,9 +1329,12 @@ pub fn set_session_detector(
     if session.listening.detector == normalized {
         return Ok(session::snapshot_of(session));
     }
-    if normalized.google_opt_in && !session.listening.gemini_key_configured {
+    if normalized.google_opt_in
+        && session.provider == crate::catalog::AnswerProvider::Gemini
+        && !session.listening.gemini_key_configured
+    {
         return Err(
-            "Save a Gemini key in setup before opting in to Google Decisions.".to_string(),
+            "Save a Gemini key in setup before using Gemini Decisions.".to_string(),
         );
     }
     session.listening.detector = normalized;
@@ -1389,6 +1380,11 @@ pub fn edit_speech_draft(
         .iter()
         .position(|draft| draft.id == draft_id)
         .ok_or_else(|| "That speech draft is no longer available.".to_string())?;
+    session.metrics.reliability.corrections = session
+        .metrics
+        .reliability
+        .corrections
+        .saturating_add(1);
     session.listening.drafts[index].text = trimmed.to_string();
     session.listening.drafts[index].edited = true;
     session.listening.drafts[index].held_reason = Some(
@@ -1464,6 +1460,11 @@ pub fn apply_speech_correction(
         .ok_or_else(|| "That speech draft is no longer available.".to_string())?;
     session.listening.drafts[index].text = updated;
     session.listening.drafts[index].edited = true;
+    session.metrics.reliability.corrections = session
+        .metrics
+        .reliability
+        .corrections
+        .saturating_add(1);
     refresh_draft_suggestions(session, index);
     bump_revision(session);
     session.listening.touch();

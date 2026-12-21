@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::{implement, Interface, HRESULT, PCSTR, PCWSTR, PWSTR};
+use windows::core::{implement, Interface, BOOL, HRESULT, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, FILETIME, HANDLE, HWND, LPARAM, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
@@ -132,7 +132,9 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
         if let Ok(mut guard) = self.outcome.lock() {
             *guard = Some(outcome);
         }
-        let _ = windows::Win32::System::Threading::SetEvent(HANDLE(self.event as *mut _));
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetEvent(HANDLE(self.event as *mut _));
+        }
         Ok(())
     }
 }
@@ -404,6 +406,19 @@ fn process_identity(pid: u32) -> Result<(u64, String), String> {
     result
 }
 
+pub fn default_output_source_id() -> Result<String, CaptureStartError> {
+    let _com = ComGuard::enter()?;
+    let error = || CaptureStartError::new(CaptureErrorKind::SourceUnavailable, "No default speaker is available.");
+    let enumerator = unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None::<&windows::core::IUnknown>, CLSCTX_ALL)
+    }.map_err(|_| error())?;
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, windows::Win32::Media::Audio::eConsole) }.map_err(|_| error())?;
+    let ptr = unsafe { device.GetId() }.map_err(|_| error())?;
+    let id = unsafe { ptr.to_string() }.map_err(|_| error());
+    unsafe { CoTaskMemFree(Some(ptr.as_ptr() as *const _)); }
+    Ok(format!("win-device:{}", id?))
+}
+
 pub fn resolve_source(source_id: &str) -> Result<ResolvedSource, CaptureStartError> {
     let _com = ComGuard::enter()?;
     if let Some(endpoint_id) = source_id.strip_prefix("win-device:") {
@@ -529,34 +544,40 @@ pub fn start_capture(source: ResolvedSource) -> Result<CaptureSession, CaptureSt
     let native_control = control.clone();
     let native_source = source.clone();
     let native_event_tx = event_tx.clone();
-    let native_handle = thread::Builder::new()
-        .name("interview-monk-audio".to_string())
-        .spawn(move || {
-            run_capture_thread(
-                native_source,
-                raw_tx,
-                native_event_tx,
-                native_control,
-                ready_tx,
-            );
-        })
-        .map_err(|_| {
-            CaptureStartError::new(
-                CaptureErrorKind::Internal,
-                "The native audio capture worker could not start.",
-            )
-        })?;
+    let mut native_handle = Some(
+        thread::Builder::new()
+            .name("interview-monk-audio".to_string())
+            .spawn(move || {
+                run_capture_thread(
+                    native_source,
+                    raw_tx,
+                    native_event_tx,
+                    native_control,
+                    ready_tx,
+                );
+            })
+            .map_err(|_| {
+                CaptureStartError::new(
+                    CaptureErrorKind::Internal,
+                    "The native audio capture worker could not start.",
+                )
+            })?,
+    );
 
     let format = match ready_rx.recv_timeout(Duration::from_secs(12)) {
         Ok(Ok(format)) => format,
         Ok(Err(error)) => {
             control.signal_stop();
-            let _ = native_handle.join();
+            if let Some(handle) = native_handle.take() {
+                let _ = handle.join();
+            }
             return Err(error);
         }
         Err(_) => {
             control.signal_stop();
-            let _ = native_handle.join();
+            if let Some(handle) = native_handle.take() {
+                let _ = handle.join();
+            }
             return Err(CaptureStartError::new(
                 CaptureErrorKind::Internal,
                 "Audio capture did not start in time.",
@@ -565,7 +586,7 @@ pub fn start_capture(source: ResolvedSource) -> Result<CaptureSession, CaptureSt
     };
 
     let processor_event_tx = event_tx;
-    let processor_handle = thread::Builder::new()
+    let processor_result = thread::Builder::new()
         .name("interview-monk-pcm".to_string())
         .spawn(move || {
             let mut processor = PcmProcessor::new(format.sample_rate, format.channels, format.format);
@@ -593,16 +614,29 @@ pub fn start_capture(source: ResolvedSource) -> Result<CaptureSession, CaptureSt
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-        })
-        .map_err(|_| {
+        });
+    let processor_handle = match processor_result {
+        Ok(handle) => handle,
+        Err(_) => {
             control.signal_stop();
-            let _ = native_handle.join();
-            CaptureStartError::new(
+            if let Some(handle) = native_handle.take() {
+                let _ = handle.join();
+            }
+            return Err(CaptureStartError::new(
                 CaptureErrorKind::Internal,
                 "The PCM conversion worker could not start.",
-            )
-        })?;
+            ));
+        }
+    };
 
+    let Some(native_handle) = native_handle.take() else {
+        control.signal_stop();
+        let _ = processor_handle.join();
+        return Err(CaptureStartError::new(
+            CaptureErrorKind::Internal,
+            "The native audio capture worker could not be attached.",
+        ));
+    };
     control.attach(vec![native_handle, processor_handle]);
     Ok(CaptureSession {
         control,

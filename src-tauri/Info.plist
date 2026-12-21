@@ -2,7 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Interview Monk uses the selected microphone to transcribe speech while listening.</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>Interview Monk captures audio from the call application or output device you explicitly select so Deepgram can transcribe it while listening is active.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Interview Monk captures only the display or window you explicitly select for a single in-memory screenshot you review before sending.</string>
 </dict>
 </plist>

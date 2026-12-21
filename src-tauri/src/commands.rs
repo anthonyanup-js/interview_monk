@@ -11,10 +11,11 @@ use crate::detection::{DetectorSettings, HoldKind};
 use crate::documents::{self, DocumentExtraction, DocumentExtractionError};
 use crate::interview::{self, ContextScope, InterviewType, TranscriptionLanguageConfig};
 use crate::listening::{self, ListeningSnapshot};
+use crate::screenshot::{self, ScreenSourceCatalog};
 use crate::session::{
     self, AnswerChannelEvent, GeminiThinkingSetting, LinkedCodeRef, ReplyTargetInput,
-    ResponseMode, SendOptions, SendQuestionOutcome, SendStatus, SessionReviewDocuments,
-    SessionSnapshot,
+    ResponseMode, ScreenshotBeginResponse, ScreenshotCaptureResponse, SendOptions,
+    SendQuestionOutcome, SendStatus, SessionClockSync, SessionReviewDocuments, SessionSnapshot,
 };
 use crate::setup::{self, SetupSnapshot, UsernameCheckResponse, UsernameCheckStatus};
 use crate::shortcuts::{self, ShortcutAction, ShortcutInfo};
@@ -443,6 +444,7 @@ pub fn send_question(
     base_revision: u64,
     allow_personal_in_problem_only: bool,
     speech_draft_id: Option<String>,
+    screenshot_revision: Option<u64>,
     submission_id: Option<String>,
     reply_to_question_ids: Option<Vec<String>>,
     replace_current: Option<bool>,
@@ -465,6 +467,7 @@ pub fn send_question(
         base_revision,
         allow_personal_in_problem_only,
         speech_draft_id,
+        screenshot_revision,
         options,
         channel,
     )
@@ -835,40 +838,41 @@ pub async fn send_now(
             return Err("The manual send wait was cancelled before the turn ended.".to_string())
         }
         None => {
-            let state = app.state::<AppState>();
-            let mut store = session::lock_store(state.inner());
-            let still_reserved = store
-                .active
-                .as_ref()
-                .filter(|session| session.id == session_id)
-                .and_then(|session| session.listening.automation.manual_reservation.as_ref())
-                .map(|reservation| reservation.id == reservation_id)
-                .unwrap_or(false);
-            if still_reserved {
-                let draft = store.active.as_mut().and_then(|session| {
-                    automation::expire_manual_reservation(
-                        session,
-                        reservation_id,
-                        "The turn did not end within one second. The visible speech was kept as a draft.",
-                    )
-                });
-                drop(store);
-                listening::emit_session_listening(&app, session_id);
-                if draft.is_some() {
-                    return Ok(SendQuestionOutcome {
-                        status: SendStatus::Drafted,
-                        message: Some(
-                            "The turn did not end in time. The visible speech was kept as a review draft."
-                                .to_string(),
-                        ),
-                        prompt: None,
+            {
+                let state = app.state::<AppState>();
+                let mut store = session::lock_store(state.inner());
+                let still_reserved = store
+                    .active
+                    .as_ref()
+                    .filter(|session| session.id == session_id)
+                    .and_then(|session| session.listening.automation.manual_reservation.as_ref())
+                    .map(|reservation| reservation.id == reservation_id)
+                    .unwrap_or(false);
+                if still_reserved {
+                    let draft = store.active.as_mut().and_then(|session| {
+                        automation::expire_manual_reservation(
+                            session,
+                            reservation_id,
+                            "The turn did not end within one second. The visible speech was kept as a draft.",
+                        )
                     });
+                    drop(store);
+                    listening::emit_session_listening(&app, session_id);
+                    if draft.is_some() {
+                        return Ok(SendQuestionOutcome {
+                            status: SendStatus::Drafted,
+                            message: Some(
+                                "The turn did not end in time. The visible speech was kept as a review draft."
+                                    .to_string(),
+                            ),
+                            prompt: None,
+                        });
+                    }
+                    return Err(
+                        "The turn did not end within one second. No speech was sent.".to_string(),
+                    );
                 }
-                return Err(
-                    "The turn did not end within one second. No speech was sent.".to_string(),
-                );
             }
-            drop(store);
             rx.await
                 .map_err(|_| "The manual send wait was cancelled before the turn ended.".to_string())?
         }
@@ -1011,6 +1015,127 @@ pub fn merge_and_regenerate(
         draft_id,
         base_revision,
         channel,
+    )
+}
+
+#[tauri::command]
+pub async fn list_screen_sources() -> ScreenSourceCatalog {
+    match tauri::async_runtime::spawn_blocking(screenshot::list_sources).await {
+        Ok(catalog) => catalog,
+        Err(_) => screenshot::unsupported_catalog("The screen source list could not be loaded."),
+    }
+}
+
+#[tauri::command]
+pub fn begin_screenshot(
+    app: AppHandle,
+    session_id: u64,
+    base_revision: u64,
+) -> Result<ScreenshotBeginResponse, String> {
+    let state = app.state::<AppState>();
+    session::begin_screenshot(state.inner(), session_id, base_revision)
+}
+
+#[tauri::command]
+pub async fn capture_screenshot(
+    app: AppHandle,
+    session_id: u64,
+    revision: u64,
+    source_id: String,
+    source_name: String,
+) -> Result<ScreenshotCaptureResponse, String> {
+    session::capture_screenshot(&app, session_id, revision, source_id, source_name).await
+}
+
+#[tauri::command]
+pub async fn capture_top_screenshot(
+    app: AppHandle,
+    session_id: u64,
+    revision: u64,
+) -> Result<ScreenshotCaptureResponse, String> {
+    session::capture_top_screenshot_auto(&app, session_id, revision).await
+}
+
+#[tauri::command]
+pub fn cancel_screenshot(
+    app: AppHandle,
+    session_id: u64,
+    revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::cancel_screenshot(state.inner(), session_id, revision)
+}
+
+#[tauri::command]
+pub fn remove_screenshot(
+    app: AppHandle,
+    session_id: u64,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::remove_screenshot(state.inner(), session_id, base_revision)
+}
+
+#[tauri::command]
+pub fn discard_session_media(
+    app: AppHandle,
+    session_id: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::discard_session_media(state.inner(), session_id)
+}
+
+#[tauri::command]
+pub fn get_screenshot_preview(
+    app: AppHandle,
+    session_id: u64,
+    revision: u64,
+) -> Option<String> {
+    let state = app.state::<AppState>();
+    session::screenshot_preview_data_url(state.inner(), session_id, revision)
+}
+
+#[tauri::command]
+pub fn sync_session_clock(app: AppHandle, session_id: u64) -> Result<SessionClockSync, String> {
+    let state = app.state::<AppState>();
+    session::sync_session_clock(state.inner(), session_id)
+}
+
+#[tauri::command]
+pub fn ack_ui_render(
+    app: AppHandle,
+    session_id: u64,
+    attempt_id: String,
+    operation_id: u64,
+    mapped_session_ms: u64,
+    uncertainty_ms: u64,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    session::acknowledge_ui_render(
+        state.inner(),
+        session_id,
+        attempt_id,
+        operation_id,
+        mapped_session_ms,
+        uncertainty_ms,
+    )
+}
+
+#[tauri::command]
+pub fn set_question_missed(
+    app: AppHandle,
+    session_id: u64,
+    question_id: String,
+    missed: bool,
+    base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    session::set_question_missed(
+        state.inner(),
+        session_id,
+        question_id,
+        missed,
+        base_revision,
     )
 }
 

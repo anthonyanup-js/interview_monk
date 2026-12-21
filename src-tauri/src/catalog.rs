@@ -320,7 +320,7 @@ fn parse_modalities(value: &str) -> Vec<String> {
 
 fn parse_openrouter_model(item: OpenRouterModel) -> Option<ModelInfo> {
     let id = item.id.trim().to_string();
-    if id.is_empty() {
+    if id.is_empty() || matches!(id.as_str(), "openrouter/auto" | "openrouter/free") {
         return None;
     }
     let architecture = item.architecture.unwrap_or_default();

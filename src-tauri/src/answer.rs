@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,6 +8,7 @@ use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::catalog::{AnswerProvider, ModelInfo};
+use crate::metrics::{self, ProviderUsage};
 
 pub const FIRST_TEXT_DEADLINE: Duration = Duration::from_secs(5);
 pub const INACTIVITY_DEADLINE: Duration = Duration::from_secs(8);
@@ -35,6 +37,7 @@ pub enum AnswerErrorCode {
     Interrupted,
     MemoryLimit,
     Stopped,
+    ImageUnsupported,
     Internal,
 }
 
@@ -79,7 +82,35 @@ impl AnswerErrorCode {
                 "The answer reached the in-memory response limit and was stopped. The partial answer was preserved."
             }
             Self::Stopped => "The answer was stopped.",
+            Self::ImageUnsupported => {
+                "The provider could not accept the screenshot. Choose another compatible model or retake the screenshot."
+            }
             Self::Internal => "The answer request could not be started.",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingKey => "missing_key",
+            Self::VaultError => "vault_error",
+            Self::BadCredentials => "bad_credentials",
+            Self::MissingAccess => "missing_access",
+            Self::PaymentRequired => "payment_required",
+            Self::RateLimited => "rate_limited",
+            Self::ModelUnavailable => "model_unavailable",
+            Self::Timeout => "timeout",
+            Self::Network => "network",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::RequestRejected => "request_rejected",
+            Self::InvalidResponse => "invalid_response",
+            Self::Blocked => "blocked",
+            Self::OutputLimit => "output_limit",
+            Self::EmptyResponse => "empty_response",
+            Self::Interrupted => "interrupted",
+            Self::MemoryLimit => "memory_limit",
+            Self::Stopped => "stopped",
+            Self::ImageUnsupported => "image_unsupported",
+            Self::Internal => "internal",
         }
     }
 }
@@ -98,6 +129,44 @@ pub fn build_client() -> Result<reqwest::Client, AnswerErrorCode> {
         .map_err(|_| AnswerErrorCode::Network)
 }
 
+#[derive(Clone, Debug)]
+pub struct AnswerImage {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+pub struct AnswerTimeline {
+    session_started_at: Instant,
+    dispatch_session_ms: AtomicU64,
+    dispatched: AtomicBool,
+}
+
+impl AnswerTimeline {
+    pub fn new(session_started_at: Instant) -> Self {
+        Self {
+            session_started_at,
+            dispatch_session_ms: AtomicU64::new(0),
+            dispatched: AtomicBool::new(false),
+        }
+    }
+
+    pub fn mark_dispatch(&self, dispatched_at: Instant) {
+        let milliseconds = dispatched_at
+            .saturating_duration_since(self.session_started_at)
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        self.dispatch_session_ms
+            .store(milliseconds, Ordering::SeqCst);
+        self.dispatched.store(true, Ordering::SeqCst);
+    }
+
+    pub fn dispatch_session_ms(&self) -> Option<u64> {
+        self.dispatched
+            .load(Ordering::SeqCst)
+            .then(|| self.dispatch_session_ms.load(Ordering::SeqCst))
+    }
+}
+
 pub struct AnswerPlan {
     pub provider: AnswerProvider,
     pub model: ModelInfo,
@@ -106,6 +175,9 @@ pub struct AnswerPlan {
     pub prefer_low_latency: bool,
     pub lower_gemini_thinking: bool,
     pub max_answer_bytes: usize,
+    pub image: Option<AnswerImage>,
+    pub code_only: bool,
+    pub timeline: Option<Arc<AnswerTimeline>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +197,11 @@ pub struct StreamOutcome {
     pub first_visible_text_ms: Option<u64>,
     pub first_code_line_ms: Option<u64>,
     pub total_ms: u64,
+    pub usage: Option<ProviderUsage>,
+    pub first_useful_text_ms: Option<u64>,
+    pub first_useful_kind: Option<String>,
+    pub first_closed_code_block_ms: Option<u64>,
+    pub unfinished_code_block: bool,
 }
 
 impl StreamOutcome {
@@ -147,6 +224,11 @@ impl StreamOutcome {
             first_visible_text_ms,
             first_code_line_ms,
             total_ms,
+            usage: None,
+            first_useful_text_ms: None,
+            first_useful_kind: None,
+            first_closed_code_block_ms: None,
+            unfinished_code_block: false,
         }
     }
 }
@@ -161,14 +243,21 @@ struct OpenRouterMessage<'a> {
 #[serde(untagged)]
 enum OpenRouterContent<'a> {
     Text(&'a str),
-    Parts(Vec<OpenRouterTextPart<'a>>),
+    Parts(Vec<OpenRouterPart<'a>>),
 }
 
 #[derive(Serialize)]
-struct OpenRouterTextPart<'a> {
-    #[serde(rename = "type")]
-    kind: &'a str,
-    text: &'a str,
+struct OpenRouterImageUrl<'a> {
+    url: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum OpenRouterPart<'a> {
+    #[serde(rename = "text")]
+    Text { text: &'a str },
+    #[serde(rename = "image_url")]
+    ImageUrl { image_url: OpenRouterImageUrl<'a> },
 }
 
 #[derive(Serialize)]
@@ -186,15 +275,27 @@ struct OpenRouterRequest<'a> {
 }
 
 #[derive(Serialize)]
-struct GeminiTextPart<'a> {
-    text: &'a str,
+#[serde(rename_all = "camelCase")]
+struct GeminiInlineData<'a> {
+    mime_type: &'a str,
+    data: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum GeminiPart<'a> {
+    Text { text: &'a str },
+    InlineData {
+        #[serde(rename = "inlineData")]
+        inline_data: GeminiInlineData<'a>,
+    },
 }
 
 #[derive(Serialize)]
 struct GeminiContent<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<&'a str>,
-    parts: Vec<GeminiTextPart<'a>>,
+    parts: Vec<GeminiPart<'a>>,
 }
 
 #[derive(Serialize)]
@@ -334,6 +435,37 @@ fn outcome_completed(
     )
 }
 
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut index = 0usize;
+    while index + 3 <= bytes.len() {
+        let chunk = ((bytes[index] as u32) << 16)
+            | ((bytes[index + 1] as u32) << 8)
+            | (bytes[index + 2] as u32);
+        output.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
+        output.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
+        output.push(TABLE[((chunk >> 6) & 0x3f) as usize] as char);
+        output.push(TABLE[(chunk & 0x3f) as usize] as char);
+        index += 3;
+    }
+    let remaining = bytes.len().saturating_sub(index);
+    if remaining == 1 {
+        let chunk = (bytes[index] as u32) << 16;
+        output.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
+        output.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
+        output.push('=');
+        output.push('=');
+    } else if remaining == 2 {
+        let chunk = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
+        output.push(TABLE[((chunk >> 18) & 0x3f) as usize] as char);
+        output.push(TABLE[((chunk >> 12) & 0x3f) as usize] as char);
+        output.push(TABLE[((chunk >> 6) & 0x3f) as usize] as char);
+        output.push('=');
+    }
+    output
+}
+
 fn prefix_within_bytes(value: &str, max_bytes: usize) -> &str {
     if value.len() <= max_bytes {
         return value;
@@ -353,14 +485,14 @@ fn prefix_within_bytes(value: &str, max_bytes: usize) -> &str {
 struct CodeLineTracker {
     line: String,
     inside_fence: bool,
+    fence_has_content: bool,
     first_code_ms: Option<u64>,
+    first_completed_code_line_ms: Option<u64>,
+    first_closed_block_ms: Option<u64>,
 }
 
 impl CodeLineTracker {
     fn feed(&mut self, delta: &str, elapsed: u64) {
-        if self.first_code_ms.is_some() {
-            return;
-        }
         for character in delta.chars() {
             if character == '\n' {
                 let line = std::mem::take(&mut self.line);
@@ -376,6 +508,7 @@ impl CodeLineTracker {
                 && !trimmed.chars().all(|character| character == '`')
             {
                 self.first_code_ms = Some(elapsed);
+                self.fence_has_content = true;
             }
         }
     }
@@ -383,13 +516,207 @@ impl CodeLineTracker {
     fn complete_line(&mut self, line: &str, elapsed: u64) {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
+            if self.inside_fence {
+                if self.fence_has_content && self.first_closed_block_ms.is_none() {
+                    self.first_closed_block_ms = Some(elapsed);
+                }
+                self.fence_has_content = false;
+            }
             self.inside_fence = !self.inside_fence;
             return;
         }
-        if self.inside_fence && !trimmed.is_empty() && self.first_code_ms.is_none() {
-            self.first_code_ms = Some(elapsed);
+        if self.inside_fence && !trimmed.is_empty() {
+            self.fence_has_content = true;
+            if self.first_code_ms.is_none() {
+                self.first_code_ms = Some(elapsed);
+            }
+            if self.first_completed_code_line_ms.is_none() {
+                self.first_completed_code_line_ms = Some(elapsed);
+            }
         }
     }
+
+    fn finish(&mut self, elapsed: u64) -> (Option<u64>, bool) {
+        let line = std::mem::take(&mut self.line);
+        if !line.trim().is_empty() {
+            self.complete_line(&line, elapsed);
+        }
+        (self.first_closed_block_ms, self.inside_fence)
+    }
+}
+
+#[derive(Clone, Default)]
+struct ContentTracker {
+    buffer: String,
+    first_useful_ms: Option<u64>,
+    first_useful_kind: Option<String>,
+    code_only: bool,
+}
+
+impl ContentTracker {
+    fn new(code_only: bool) -> Self {
+        Self {
+            code_only,
+            ..Self::default()
+        }
+    }
+
+    fn feed(&mut self, delta: &str, elapsed: u64, tracker: &CodeLineTracker) {
+        if self.first_useful_ms.is_some() {
+            return;
+        }
+        if self.code_only {
+            if let Some(completed_ms) = tracker.first_completed_code_line_ms {
+                self.first_useful_ms = Some(completed_ms);
+                self.first_useful_kind = Some("code".to_string());
+            }
+            return;
+        }
+        let remaining_capacity = 8_192usize.saturating_sub(self.buffer.len());
+        if remaining_capacity == 0 {
+            return;
+        }
+        let mut slice = delta;
+        if delta.len() > remaining_capacity {
+            let mut end = 0usize;
+            for (index, character) in delta.char_indices() {
+                let next = index + character.len_utf8();
+                if next > remaining_capacity {
+                    break;
+                }
+                end = next;
+            }
+            slice = &delta[..end];
+        }
+        self.buffer.push_str(slice);
+        if let Some((kind, _)) = detect_first_useful(self.buffer.as_str()) {
+            self.first_useful_ms = Some(elapsed);
+            self.first_useful_kind = Some(kind.to_string());
+        }
+    }
+
+    fn finalize(&mut self, elapsed: u64, tracker: &CodeLineTracker) {
+        if self.code_only
+            && self.first_useful_ms.is_none()
+            && tracker.first_completed_code_line_ms.is_some()
+        {
+            self.first_useful_ms = Some(elapsed);
+            self.first_useful_kind = Some("code".to_string());
+        }
+    }
+}
+
+fn strip_greeting_prefix(mut candidate: &str) -> &str {
+    const PREFIXES: &[&str] = &[
+        "i would be happy to",
+        "i'd be happy to",
+        "great question",
+        "good question",
+        "of course",
+        "no problem",
+        "happy to",
+        "here is",
+        "here are",
+        "here's",
+        "below is",
+        "below are",
+        "let me",
+        "let's",
+        "certainly",
+        "absolutely",
+        "sure",
+        "yes",
+        "no",
+    ];
+    loop {
+        let lower = candidate.to_ascii_lowercase();
+        let mut matched = None;
+        for prefix in PREFIXES {
+            if !lower.starts_with(*prefix) {
+                continue;
+            }
+            let rest = &candidate[prefix.len()..];
+            let boundary = rest
+                .chars()
+                .next()
+                .map(|character| !character.is_alphanumeric())
+                .unwrap_or(true);
+            if boundary {
+                matched = Some(prefix.len());
+                break;
+            }
+        }
+        let Some(index) = matched else {
+            break;
+        };
+        candidate = candidate[index..]
+            .trim_start_matches(|character: char| !character.is_alphanumeric());
+        if candidate.is_empty() {
+            break;
+        }
+    }
+    candidate
+}
+
+fn detect_first_useful(buffer: &str) -> Option<(&'static str, usize)> {
+    let mut inside_fence = false;
+    let mut offset = 0usize;
+    for raw_line in buffer.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let complete_line = raw_line.ends_with('\n');
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            inside_fence = !inside_fence;
+            offset += line_len;
+            continue;
+        }
+        if inside_fence {
+            offset += line_len;
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            offset += line_len;
+            continue;
+        }
+        let candidate = strip_greeting_prefix(trimmed);
+        let words = candidate
+            .split_whitespace()
+            .filter(|word| word.chars().any(|character| character.is_alphanumeric()))
+            .count();
+        if words == 0 {
+            offset += line_len;
+            continue;
+        }
+        let candidate_trimmed = candidate.trim_end();
+        let ends_label = candidate_trimmed.ends_with(':');
+        if ends_label && words <= 6 {
+            offset += line_len;
+            continue;
+        }
+        let ends_sentence = matches!(
+            candidate_trimmed.chars().last(),
+            Some('.' | '!' | '?' | ';')
+        );
+        if !complete_line && !ends_sentence && words < 4 {
+            offset += line_len;
+            continue;
+        }
+        let candidate_lower = candidate.to_ascii_lowercase();
+        let clarification_starts = [
+            "could you", "can you", "would you", "what is", "what are", "which ",
+            "please provide", "please share", "please paste", "please clarify",
+            "do you mean", "is it", "are you asking", "i need", "can i see",
+            "what does", "where is",
+        ];
+        let is_clarification = candidate_trimmed.ends_with('?')
+            || clarification_starts
+                .iter()
+                .any(|prefix| candidate_lower.starts_with(*prefix));
+        let kind = if is_clarification { "clarification" } else { "solution" };
+        return Some((kind, offset));
+    }
+    None
 }
 
 struct SseParser {
@@ -671,6 +998,15 @@ fn parse_error_from_value(parsed: &Value) -> Option<ParsedProviderError> {
     }
 }
 
+fn openrouter_model_matches(expected: &str, parsed: &Value) -> bool {
+    let has_content = parsed.get("choices").and_then(Value::as_array)
+        .is_some_and(|choices| choices.iter().any(|choice| choice.get("delta").is_some()));
+    match parsed.get("model").and_then(Value::as_str) {
+        Some(model) => model == expected,
+        None => !has_content,
+    }
+}
+
 fn process_openrouter_event(parsed: &Value) -> ParsedEvent {
     let mut event = ParsedEvent::default();
     if let Some(error) = parse_error_from_value(parsed) {
@@ -933,6 +1269,25 @@ fn classify_http_status(
     status_to_error_code(code_number)
 }
 
+fn with_stream_metrics(
+    mut outcome: StreamOutcome,
+    usage: &Option<ProviderUsage>,
+    content: &ContentTracker,
+    tracker: &mut CodeLineTracker,
+    started: Instant,
+) -> StreamOutcome {
+    let finished_at = elapsed_ms(started, Instant::now());
+    let (closed_block_ms, unfinished_block) = tracker.finish(finished_at);
+    let mut content = content.clone();
+    content.finalize(finished_at, tracker);
+    outcome.usage = usage.clone();
+    outcome.first_useful_text_ms = content.first_useful_ms;
+    outcome.first_useful_kind = content.first_useful_kind.clone();
+    outcome.first_closed_code_block_ms = closed_block_ms;
+    outcome.unfinished_code_block = unfinished_block;
+    outcome
+}
+
 pub async fn stream_answer<F>(
     plan: AnswerPlan,
     transport: Arc<AnswerTransport>,
@@ -955,7 +1310,8 @@ where
     }
     let request = match plan.provider {
         AnswerProvider::OpenRouter => {
-            if plan.model.id.trim().is_empty() {
+            if plan.model.id.trim().is_empty()
+                || matches!(plan.model.id.as_str(), "openrouter/auto" | "openrouter/free") {
                 return outcome_failed(
                     AnswerErrorCode::RequestRejected,
                     None,
@@ -966,25 +1322,40 @@ where
                     None,
                 );
             }
-            let parts: Vec<OpenRouterTextPart<'_>> = plan
-                .parts
-                .iter()
-                .map(|part| OpenRouterTextPart {
-                    kind: "text",
-                    text: part.as_str(),
-                })
-                .collect();
+            let image_data_url = plan.image.as_ref().map(|image| {
+                format!(
+                    "data:{};base64,{}",
+                    image.mime_type,
+                    base64_encode(image.bytes.as_slice())
+                )
+            });
+            // A single text block preserves context order across upstream chat models.
+            let user_text = plan.parts.join("\n\n");
+            let content = if let Some(data_url) = image_data_url.as_deref() {
+                OpenRouterContent::Parts(vec![
+                    OpenRouterPart::Text { text: user_text.as_str() },
+                    OpenRouterPart::ImageUrl {
+                        image_url: OpenRouterImageUrl { url: data_url },
+                    },
+                ])
+            } else {
+                OpenRouterContent::Text(user_text.as_str())
+            };
+            let instruction = format!(
+                "{}\n\nThe selected model ID is {}. If asked which model is selected, report this ID. Do not claim a different model identity.",
+                plan.system_instruction, plan.model.id
+            );
             let body = OpenRouterRequest {
                 model: plan.model.id.as_str(),
                 stream: true,
                 messages: vec![
                     OpenRouterMessage {
                         role: "system",
-                        content: OpenRouterContent::Text(plan.system_instruction.as_str()),
+                        content: OpenRouterContent::Text(instruction.as_str()),
                     },
                     OpenRouterMessage {
                         role: "user",
-                        content: OpenRouterContent::Parts(parts),
+                        content,
                     },
                 ],
                 provider: if plan.prefer_low_latency {
@@ -1011,17 +1382,29 @@ where
                     None,
                 );
             }
-            let parts: Vec<GeminiTextPart<'_>> = plan
+            let image_base64 = plan
+                .image
+                .as_ref()
+                .map(|image| base64_encode(image.bytes.as_slice()));
+            let mut parts: Vec<GeminiPart<'_>> = plan
                 .parts
                 .iter()
-                .map(|part| GeminiTextPart {
+                .map(|part| GeminiPart::Text {
                     text: part.as_str(),
                 })
                 .collect();
+            if let (Some(image), Some(data)) = (plan.image.as_ref(), image_base64.as_deref()) {
+                parts.push(GeminiPart::InlineData {
+                    inline_data: GeminiInlineData {
+                        mime_type: image.mime_type.as_str(),
+                        data,
+                    },
+                });
+            }
             let body = GeminiRequest {
                 system_instruction: GeminiContent {
                     role: None,
-                    parts: vec![GeminiTextPart {
+                    parts: vec![GeminiPart::Text {
                         text: plan.system_instruction.as_str(),
                     }],
                 },
@@ -1052,6 +1435,9 @@ where
     };
 
     let started = Instant::now();
+    if let Some(timeline) = plan.timeline.as_ref() {
+        timeline.mark_dispatch(started);
+    }
     let cancel = wait_for_cancel(&mut cancel_rx);
     tokio::pin!(cancel);
     let send_future = request.send();
@@ -1101,7 +1487,10 @@ where
             Ok(Ok(text)) => text,
             _ => String::new(),
         };
-        let code = classify_http_status(status, plan.provider, &body);
+        let mut code = classify_http_status(status, plan.provider, &body);
+        if plan.image.is_some() && code == AnswerErrorCode::RequestRejected {
+            code = AnswerErrorCode::ImageUnsupported;
+        }
         let retry_after_secs =
             retry_header.or_else(|| retry_delay_from_body(plan.provider, &body));
         return outcome_failed(
@@ -1121,6 +1510,9 @@ where
     let mut first_visible_text_ms: Option<u64> = None;
     let mut first_code_line_ms: Option<u64> = None;
     let mut code_tracker = CodeLineTracker::default();
+    let mut content_tracker = ContentTracker::new(plan.code_only);
+    let mut usage: Option<ProviderUsage> = None;
+    let mut pending_finish_reason: Option<String> = None;
 
     loop {
         let deadline = match first_visible_at {
@@ -1129,6 +1521,17 @@ where
         };
         let now = Instant::now();
         if now >= deadline {
+            if let Some(finish_reason) = pending_finish_reason.take() {
+                let outcome = finish_outcome(
+                    plan.provider,
+                    finish_reason.as_str(),
+                    text,
+                    started,
+                    first_visible_text_ms,
+                    first_code_line_ms,
+                );
+                return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
+            }
             let message = if first_visible_at.is_none() {
                 format!(
                     "The provider did not send visible text within {} seconds.",
@@ -1140,7 +1543,7 @@ where
                     INACTIVITY_DEADLINE.as_secs()
                 )
             };
-            return outcome_incomplete(
+            let outcome = outcome_incomplete(
                 AnswerErrorCode::Timeout,
                 Some(message),
                 text,
@@ -1149,11 +1552,13 @@ where
                 first_visible_text_ms,
                 first_code_line_ms,
             );
+            return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
         }
         let wait = deadline.saturating_duration_since(now);
         let chunk_result = tokio::select! {
             _ = &mut cancel => {
-                return outcome_stopped(text, started, first_visible_text_ms, first_code_line_ms);
+                let outcome = outcome_stopped(text, started, first_visible_text_ms, first_code_line_ms);
+                return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
             }
             result = tokio::time::timeout(wait, response.chunk()) => result,
         };
@@ -1161,6 +1566,17 @@ where
         let mut reached_eof = false;
         let events: Vec<String> = match chunk_result {
             Err(_) => {
+                if let Some(finish_reason) = pending_finish_reason.take() {
+                    let outcome = finish_outcome(
+                        plan.provider,
+                        finish_reason.as_str(),
+                        text,
+                        started,
+                        first_visible_text_ms,
+                        first_code_line_ms,
+                    );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
+                }
                 let message = if first_visible_at.is_none() {
                     format!(
                         "The provider did not send visible text within {} seconds.",
@@ -1172,7 +1588,7 @@ where
                         INACTIVITY_DEADLINE.as_secs()
                     )
                 };
-                return outcome_incomplete(
+                let outcome = outcome_incomplete(
                     AnswerErrorCode::Timeout,
                     Some(message),
                     text,
@@ -1181,10 +1597,22 @@ where
                     first_visible_text_ms,
                     first_code_line_ms,
                 );
+                return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
             }
             Ok(Err(error)) => {
+                if let Some(finish_reason) = pending_finish_reason.take() {
+                    let outcome = finish_outcome(
+                        plan.provider,
+                        finish_reason.as_str(),
+                        text,
+                        started,
+                        first_visible_text_ms,
+                        first_code_line_ms,
+                    );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
+                }
                 if first_visible_at.is_some() {
-                    return outcome_incomplete(
+                    let outcome = outcome_incomplete(
                         AnswerErrorCode::Network,
                         Some("The connection was interrupted. The partial answer was preserved.".to_string()),
                         text,
@@ -1193,13 +1621,14 @@ where
                         first_visible_text_ms,
                         first_code_line_ms,
                     );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
                 }
                 let code = if error.is_timeout() {
                     AnswerErrorCode::Timeout
                 } else {
                     AnswerErrorCode::Network
                 };
-                return outcome_failed(
+                let outcome = outcome_failed(
                     code,
                     None,
                     text,
@@ -1208,11 +1637,21 @@ where
                     first_visible_text_ms,
                     first_code_line_ms,
                 );
+                return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
             }
             Ok(Ok(None)) => match parser.finish() {
                 Ok(remaining) => {
                     if remaining.is_empty() {
-                        return if text.trim().is_empty() {
+                        let outcome = if let Some(finish_reason) = pending_finish_reason.take() {
+                            finish_outcome(
+                                plan.provider,
+                                finish_reason.as_str(),
+                                text,
+                                started,
+                                first_visible_text_ms,
+                                first_code_line_ms,
+                            )
+                        } else if text.trim().is_empty() {
                             outcome_failed(
                                 AnswerErrorCode::EmptyResponse,
                                 Some("The provider closed the response before sending visible text.".to_string()),
@@ -1233,12 +1672,13 @@ where
                                 first_code_line_ms,
                             )
                         };
+                        return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
                     }
                     reached_eof = true;
                     remaining
                 }
                 Err(_) => {
-                    return outcome_failed(
+                    let outcome = outcome_failed(
                         AnswerErrorCode::InvalidResponse,
                         None,
                         text,
@@ -1247,12 +1687,13 @@ where
                         first_visible_text_ms,
                         first_code_line_ms,
                     );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
                 }
             },
             Ok(Ok(Some(bytes))) => match parser.push(&bytes) {
                 Ok(events) => events,
                 Err(_) => {
-                    return outcome_failed(
+                    let outcome = outcome_failed(
                         AnswerErrorCode::InvalidResponse,
                         None,
                         text,
@@ -1261,6 +1702,7 @@ where
                         first_visible_text_ms,
                         first_code_line_ms,
                     );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
                 }
             },
         };
@@ -1271,8 +1713,19 @@ where
                 continue;
             }
             if trimmed == "[DONE]" {
+                if let Some(finish_reason) = pending_finish_reason.take() {
+                    let outcome = finish_outcome(
+                        plan.provider,
+                        finish_reason.as_str(),
+                        text,
+                        started,
+                        first_visible_text_ms,
+                        first_code_line_ms,
+                    );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
+                }
                 if text.trim().is_empty() {
-                    return outcome_failed(
+                    let outcome = outcome_failed(
                         AnswerErrorCode::EmptyResponse,
                         None,
                         text,
@@ -1281,18 +1734,20 @@ where
                         first_visible_text_ms,
                         first_code_line_ms,
                     );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
                 }
-                return outcome_completed(
+                let outcome = outcome_completed(
                     text,
                     started,
                     first_visible_text_ms,
                     first_code_line_ms,
                 );
+                return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
             }
             let parsed: Value = match serde_json::from_str(trimmed) {
                 Ok(value) => value,
                 Err(_) => {
-                    return outcome_failed(
+                    let outcome = outcome_failed(
                         AnswerErrorCode::InvalidResponse,
                         None,
                         text,
@@ -1301,15 +1756,43 @@ where
                         first_visible_text_ms,
                         first_code_line_ms,
                     );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
                 }
             };
+            if plan.provider == AnswerProvider::OpenRouter {
+                if !openrouter_model_matches(plan.model.id.as_str(), &parsed) {
+                    let outcome = outcome_failed(
+                        AnswerErrorCode::InvalidResponse,
+                        Some("OpenRouter returned a different or unidentifiable model. The response was stopped.".to_string()),
+                        text, None, started, first_visible_text_ms, first_code_line_ms,
+                    );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
+                }
+            }
+            match plan.provider {
+                AnswerProvider::OpenRouter => {
+                    if let Some(next_usage) = metrics::parse_openrouter_usage(&parsed) {
+                        usage = Some(next_usage);
+                    }
+                }
+                AnswerProvider::Gemini => {
+                    if let Some(next_usage) = metrics::parse_gemini_usage(&parsed) {
+                        usage = Some(next_usage);
+                    }
+                }
+            }
             let event = match plan.provider {
                 AnswerProvider::OpenRouter => process_openrouter_event(&parsed),
                 AnswerProvider::Gemini => process_gemini_event(&parsed),
             };
             if let Some(error) = event.error {
-                return outcome_failed(
-                    error.code,
+                let code = if plan.image.is_some() && error.code == AnswerErrorCode::RequestRejected {
+                    AnswerErrorCode::ImageUnsupported
+                } else {
+                    error.code
+                };
+                let outcome = outcome_failed(
+                    code,
                     None,
                     text,
                     error.retry_after_secs,
@@ -1317,10 +1800,11 @@ where
                     first_visible_text_ms,
                     first_code_line_ms,
                 );
+                return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
             }
             if event.blocked {
                 if text.trim().is_empty() {
-                    return outcome_failed(
+                    let outcome = outcome_failed(
                         AnswerErrorCode::Blocked,
                         Some("The provider blocked this request.".to_string()),
                         text,
@@ -1329,8 +1813,9 @@ where
                         first_visible_text_ms,
                         first_code_line_ms,
                     );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
                 }
-                return outcome_incomplete(
+                let outcome = outcome_incomplete(
                     AnswerErrorCode::Blocked,
                     Some("The provider blocked or filtered the rest of the response. The partial answer was preserved.".to_string()),
                     text,
@@ -1339,6 +1824,7 @@ where
                     first_visible_text_ms,
                     first_code_line_ms,
                 );
+                return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
             }
             if let Some(delta) = event.text {
                 if !delta.is_empty() {
@@ -1352,20 +1838,23 @@ where
                                 first_visible_text_ms = Some(elapsed_ms(started, now));
                             }
                             first_visible_at = Some(now);
+                            let elapsed = elapsed_ms(started, now);
+                            code_tracker.feed(prefix, elapsed);
+                            content_tracker.feed(prefix, elapsed, &code_tracker);
                             if first_code_line_ms.is_none() {
-                                code_tracker.feed(prefix, elapsed_ms(started, now));
                                 first_code_line_ms = code_tracker.first_code_ms;
                             }
                             if !on_delta(prefix) {
-                                return outcome_stopped(
+                                let outcome = outcome_stopped(
                                     text,
                                     started,
                                     first_visible_text_ms,
                                     first_code_line_ms,
                                 );
+                                return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
                             }
                         }
-                        return outcome_incomplete(
+                        let outcome = outcome_incomplete(
                             AnswerErrorCode::MemoryLimit,
                             None,
                             text,
@@ -1374,6 +1863,7 @@ where
                             first_visible_text_ms,
                             first_code_line_ms,
                         );
+                        return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
                     }
                     let now = Instant::now();
                     text.push_str(&delta);
@@ -1382,22 +1872,31 @@ where
                     }
                     first_visible_at = Some(now);
                     let elapsed = elapsed_ms(started, now);
+                    code_tracker.feed(&delta, elapsed);
+                    content_tracker.feed(&delta, elapsed, &code_tracker);
                     if first_code_line_ms.is_none() {
-                        code_tracker.feed(&delta, elapsed);
                         first_code_line_ms = code_tracker.first_code_ms;
                     }
                     if !on_delta(&delta) {
-                        return outcome_stopped(
+                        let outcome = outcome_stopped(
                             text,
                             started,
                             first_visible_text_ms,
                             first_code_line_ms,
                         );
+                        return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
                     }
                 }
             }
             if let Some(finish_reason) = event.finish_reason {
-                return finish_outcome(
+                if plan.provider == AnswerProvider::OpenRouter
+                    && usage.is_none()
+                    && pending_finish_reason.is_none()
+                {
+                    pending_finish_reason = Some(finish_reason);
+                    continue;
+                }
+                let outcome = finish_outcome(
                     plan.provider,
                     finish_reason.as_str(),
                     text,
@@ -1405,10 +1904,33 @@ where
                     first_visible_text_ms,
                     first_code_line_ms,
                 );
+                return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
+            }
+            if plan.provider == AnswerProvider::OpenRouter && usage.is_some() {
+                if let Some(finish_reason) = pending_finish_reason.take() {
+                    let outcome = finish_outcome(
+                        plan.provider,
+                        finish_reason.as_str(),
+                        text,
+                        started,
+                        first_visible_text_ms,
+                        first_code_line_ms,
+                    );
+                    return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
+                }
             }
         }
         if reached_eof {
-            return if text.trim().is_empty() {
+            let outcome = if let Some(finish_reason) = pending_finish_reason.take() {
+                finish_outcome(
+                    plan.provider,
+                    finish_reason.as_str(),
+                    text,
+                    started,
+                    first_visible_text_ms,
+                    first_code_line_ms,
+                )
+            } else if text.trim().is_empty() {
                 outcome_failed(
                     AnswerErrorCode::EmptyResponse,
                     Some("The provider closed the response before sending visible text.".to_string()),
@@ -1429,6 +1951,33 @@ where
                     first_code_line_ms,
                 )
             };
+            return with_stream_metrics(outcome, &usage, &content_tracker, &mut code_tracker, started);
         }
+    }
+}
+
+#[cfg(test)]
+mod selected_model_tests {
+    use super::*;
+
+    #[test]
+    fn openrouter_request_uses_selected_id() {
+        let request = OpenRouterRequest {
+            model: "deepseek/deepseek-chat", stream: true,
+            messages: vec![OpenRouterMessage { role: "user", content: OpenRouterContent::Text("Hello") }],
+            provider: None,
+        };
+        let body = serde_json::to_value(request).unwrap();
+        assert_eq!(body["model"], "deepseek/deepseek-chat");
+        assert!(body.get("models").is_none());
+    }
+
+    #[test]
+    fn rejects_unidentified_and_different_stream_models() {
+        let expected = "deepseek/deepseek-chat";
+        assert!(openrouter_model_matches(expected, &serde_json::json!({"model": expected, "choices": [{"delta": {"content": "Hi"}}]})));
+        assert!(!openrouter_model_matches(expected, &serde_json::json!({"model": "anthropic/claude", "choices": [{"delta": {"content": "Hi"}}]})));
+        assert!(!openrouter_model_matches(expected, &serde_json::json!({"choices": [{"delta": {"content": "Hi"}}]})));
+        assert!(openrouter_model_matches(expected, &serde_json::json!({"usage": {}})));
     }
 }

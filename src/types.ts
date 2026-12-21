@@ -104,6 +104,7 @@ export interface DetectionThresholds {
 }
 
 export interface ReviewedDocumentSummary {
+  summaryText: string;
   charCount: number;
   byteCount: number;
   tokenEstimate: number;
@@ -275,6 +276,7 @@ export type AnswerErrorCode =
   | "interrupted"
   | "memory_limit"
   | "stopped"
+  | "image_unsupported"
   | "internal";
 
 export interface ContextSource {
@@ -289,6 +291,44 @@ export interface AttemptTiming {
   firstVisibleTextMs: number | null;
   firstCodeLineMs: number | null;
   totalMs: number | null;
+  approvedAtSessionMs: number | null;
+  contextReadyAtSessionMs: number | null;
+  dispatchAtSessionMs: number | null;
+  firstVisibleReceivedAtSessionMs: number | null;
+  firstCodeLineReceivedAtSessionMs: number | null;
+  firstClosedCodeBlockAtSessionMs: number | null;
+  firstUiRenderAtSessionMs: number | null;
+  uiRenderUncertaintyMs: number | null;
+  terminalAtSessionMs: number | null;
+  finalTranscriptAtSessionMs: number | null;
+  estimatedLastWordEndSessionMs: number | null;
+  decisionStartAtSessionMs: number | null;
+  decisionReadyAtSessionMs: number | null;
+  guardEndAtSessionMs: number | null;
+  guardMs: number | null;
+  queueEnterAtSessionMs: number | null;
+  queueExitAtSessionMs: number | null;
+  firstUsefulTextReceivedAtSessionMs: number | null;
+  firstUsefulKind: string | null;
+  compactContext: boolean;
+  estimatedInputTokens: number;
+  imageEstimatedTokens: number | null;
+  decisionRequests: number;
+  provisionalReused: boolean;
+  route: string | null;
+  connectionReused: boolean | null;
+  unfinishedCodeBlock: boolean;
+  inputType: string | null;
+  queued: boolean;
+  scopeAtDispatch: string | null;
+}
+
+export interface ProviderUsage {
+  promptTokens: number | null;
+  completionTokens: number | null;
+  totalTokens: number | null;
+  cachedTokens: number | null;
+  reasoningTokens: number | null;
 }
 
 export interface ISaidNote {
@@ -330,7 +370,14 @@ export interface AnswerAttempt {
   geminiThinking: GeminiThinkingSetting;
   sources: ContextSource[];
   timing: AttemptTiming;
+  usage: ProviderUsage | null;
   automatic: boolean;
+}
+
+export interface ScreenshotMarker {
+  width: number;
+  height: number;
+  mimeType: string;
 }
 
 export interface QuestionRecord {
@@ -347,6 +394,8 @@ export interface QuestionRecord {
   attempts: AnswerAttempt[];
   localNotice: LocalNoticeKind | null;
   withdrawn: boolean;
+  screenshot: ScreenshotMarker | null;
+  missedByUser: boolean;
 }
 
 export interface ProjectCorrection {
@@ -596,6 +645,184 @@ export interface ListeningChangedPayload {
   listening: ListeningSnapshot;
 }
 
+export type ScreenSourceKind = "display" | "window";
+export type ScreenPermissionState = "granted" | "not_required" | "prompt" | "denied";
+
+export interface ScreenSource {
+  id: string;
+  kind: ScreenSourceKind;
+  name: string;
+  detail: string | null;
+  width: number | null;
+  height: number | null;
+  isDefault: boolean;
+}
+
+export interface ScreenSourceCatalog {
+  platform: Platform;
+  supported: boolean;
+  permission: ScreenPermissionState;
+  reason: string | null;
+  displays: ScreenSource[];
+  windows: ScreenSource[];
+  defaultDisplayId: string | null;
+}
+
+export interface ScreenshotPreviewInfo {
+  revision: number;
+  sourceName: string;
+  sourceKind: ScreenSourceKind;
+  mimeType: string;
+  width: number;
+  height: number;
+  byteSize: number;
+  estimatedImageTokens: number;
+  preparationMs: number;
+  visionCapability: VisionCapability;
+  compatible: boolean;
+  compatibilityMessage: string | null;
+}
+
+export interface ScreenshotBeginResponse {
+  revision: number;
+  snapshot: SessionSnapshot;
+}
+
+export interface ScreenshotCaptureResponse {
+  revision: number;
+  snapshot: SessionSnapshot;
+  previewDataUrl: string;
+}
+
+export interface SessionClockSync {
+  sessionMs: number;
+}
+
+export interface UsageRow {
+  service: string;
+  modelId: string;
+  scope: string;
+  callCount: number;
+  reportedCount: number;
+  missingUsageCount: number;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  totalTokens: number | null;
+  cachedTokens: number | null;
+  reasoningTokens: number | null;
+  partial: boolean;
+}
+
+export interface SessionUsageSnapshot {
+  rows: UsageRow[];
+  deepgramStreamingMinutes: number;
+}
+
+export interface ReliabilityCounts {
+  eligibleTurns: number;
+  autoSends: number;
+  heldDrafts: number;
+  timeouts: number;
+  earlyCancellations: number;
+  corrections: number;
+  duplicateAttemptsSuppressed: number;
+  duplicateAnswers: number;
+  userMarkedMissed: number;
+  incompleteStreams: number;
+  decisionRequests: number;
+  reusedEarlyResults: number;
+}
+
+export interface SampleTiming {
+  approvedAtMs: number | null;
+  contextReadyMs: number | null;
+  dispatchMs: number | null;
+  firstVisibleReceivedMs: number | null;
+  firstUiRenderMs: number | null;
+  uiRenderUncertaintyMs: number | null;
+  terminalMs: number | null;
+  finalTranscriptMs: number | null;
+  estimatedLastWordEndMs: number | null;
+  decisionStartMs: number | null;
+  decisionReadyMs: number | null;
+  guardEndMs: number | null;
+  queueEnterMs: number | null;
+  queueExitMs: number | null;
+  firstUsefulReceivedMs: number | null;
+  firstUsefulKind: string | null;
+  firstCodeLineReceivedMs: number | null;
+  firstClosedCodeBlockReceivedMs: number | null;
+  unfinishedCodeBlock: boolean;
+}
+
+export interface SampleContext {
+  estimatedInputTokens: number;
+  imageEstimatedTokens: number | null;
+  compactContext: boolean;
+  decisionRequests: number;
+  reusedEarlyResult: boolean;
+  providerUsageReported: boolean;
+}
+
+export interface TimingSample {
+  seq: number;
+  operationId: number | null;
+  provider: string;
+  modelId: string;
+  scope: string;
+  inputType: string;
+  submission: string;
+  queued: boolean;
+  connection: string;
+  guardMs: number | null;
+  promptSizeBand: string;
+  route: string | null;
+  provisionalReused: boolean | null;
+  status: string;
+  errorCode: string | null;
+  holdKind: string | null;
+  timing: SampleTiming;
+  context: SampleContext;
+}
+
+export interface TimingMetricSummary {
+  key: string;
+  count: number;
+  medianMs: number | null;
+  p95Ms: number | null;
+  provisional: boolean;
+}
+
+export interface TimingGroup {
+  provider: string;
+  modelId: string;
+  scope: string;
+  inputType: string;
+  submission: string;
+  queued: boolean;
+  connection: string;
+  guardMs: number | null;
+  provisionalReused: boolean | null;
+  route: string | null;
+  promptSizeBand: string;
+  total: number;
+  completed: number;
+  stopped: number;
+  failed: number;
+  incomplete: number;
+  held: number;
+  timedOut: number;
+  clarificationCount: number;
+  solutionCount: number;
+  metrics: TimingMetricSummary[];
+}
+
+export interface TimingSnapshot {
+  samples: TimingSample[];
+  groups: TimingGroup[];
+  reliability: ReliabilityCounts;
+}
+
 export interface SessionSnapshot {
   sessionId: number;
   revision: number;
@@ -624,6 +851,9 @@ export interface SessionSnapshot {
   memory: MemoryUsage;
   automationHeld: boolean;
   listening: ListeningSnapshot;
+  screenshot: ScreenshotPreviewInfo | null;
+  usage: SessionUsageSnapshot;
+  timing: TimingSnapshot;
 }
 
 export interface SessionReviewDocuments {

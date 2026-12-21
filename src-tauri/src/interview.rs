@@ -116,33 +116,7 @@ impl TranscriptionLanguageConfig {
     }
 
     pub fn normalize(&self) -> Result<Self, String> {
-        match self.model {
-            TranscriptionModel::English => Ok(Self::english()),
-            TranscriptionModel::Multilingual => {
-                let mut normalized: Vec<String> = Vec::new();
-                for raw in &self.hints {
-                    let code = raw.trim();
-                    if code.is_empty() {
-                        continue;
-                    }
-                    let canonical = SUPPORTED_MULTILINGUAL_HINTS
-                        .iter()
-                        .find(|(supported, _)| supported.eq_ignore_ascii_case(code))
-                        .map(|(supported, _)| (*supported).to_string())
-                        .ok_or_else(|| {
-                            "That language hint is not supported by the multilingual transcription model."
-                                .to_string()
-                        })?;
-                    if !normalized.iter().any(|entry| entry == &canonical) {
-                        normalized.push(canonical);
-                    }
-                }
-                Ok(Self {
-                    model: TranscriptionModel::Multilingual,
-                    hints: normalized,
-                })
-            }
-        }
+        Ok(Self::english())
     }
 
     pub fn deepgram_url(&self) -> String {
@@ -174,7 +148,7 @@ pub enum InterviewType {
 
 impl Default for InterviewType {
     fn default() -> Self {
-        Self::Coding
+        Self::Technical
     }
 }
 
@@ -195,6 +169,7 @@ impl Default for ContextScope {
 pub struct ReviewedDocument {
     #[allow(dead_code)]
     pub text: String,
+    pub summary_text: String,
     pub char_count: usize,
     pub byte_count: usize,
     pub token_estimate: u64,
@@ -203,6 +178,7 @@ pub struct ReviewedDocument {
 impl ReviewedDocument {
     fn summary(&self) -> ReviewedDocumentSummary {
         ReviewedDocumentSummary {
+            summary_text: self.summary_text.clone(),
             char_count: self.char_count,
             byte_count: self.byte_count,
             token_estimate: self.token_estimate,
@@ -213,6 +189,7 @@ impl ReviewedDocument {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewedDocumentSummary {
+    pub summary_text: String,
     pub char_count: usize,
     pub byte_count: usize,
     pub token_estimate: u64,
@@ -326,6 +303,66 @@ impl InterviewState {
     }
 }
 
+// Extract source lines locally so the summary retains the author's wording.
+fn document_summary(text: &str, limit: usize, is_resume: bool) -> String {
+    if text.len() <= limit {
+        return text.trim().to_string();
+    }
+    let mut candidates: Vec<(usize, usize, String)> = Vec::new();
+    let chunks = text.lines().flat_map(|line| {
+        let mut chunks = Vec::new();
+        let mut rest = line.trim();
+        while rest.len() > 700 {
+            let mut end = 700;
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            if let Some(space) = rest[..end].rfind(char::is_whitespace) {
+                if space > end / 2 {
+                    end = space;
+                }
+            }
+            chunks.push(rest[..end].trim().to_string());
+            rest = rest[end..].trim_start();
+        }
+        if !rest.is_empty() {
+            chunks.push(rest.to_string());
+        }
+        chunks
+    });
+    for (index, excerpt) in chunks.take(4096).enumerate() {
+        let lower = excerpt.to_lowercase();
+        let signals: &[&str] = if is_resume {
+            &["experience", "project", "engineer", "develop", "led ", "built ", "increased", "reduced", "education", "skills"]
+        } else {
+            &["responsibilit", "require", "experience", "qualification", "preferred", "skills", "role", "build", "design"]
+        };
+        let mut score = signals.iter().filter(|signal| lower.contains(**signal)).count() * 3;
+        if is_resume && TECH_TERMS_CI.iter().any(|term| lower.contains(*term)) {
+            score += 3;
+        }
+        if lower.chars().any(|character| character.is_ascii_digit()) {
+            score += 2;
+        }
+        if index < 3 {
+            score += 12;
+        }
+        candidates.push((index, score, excerpt));
+    }
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut selected = Vec::new();
+    let mut used = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    for (index, _, excerpt) in candidates {
+        if used + excerpt.len() + 1 <= limit && seen.insert(excerpt.clone()) {
+            used += excerpt.len() + 1;
+            selected.push((index, excerpt));
+        }
+    }
+    selected.sort_by_key(|entry| entry.0);
+    selected.into_iter().map(|entry| entry.1).collect::<Vec<_>>().join("\n")
+}
+
 pub fn validate_reviewed_text(
     text: &str,
     label: &str,
@@ -343,6 +380,7 @@ pub fn validate_reviewed_text(
     let byte_count = text.len();
     Ok(ReviewedDocument {
         text: text.to_string(),
+        summary_text: document_summary(text, if label == "résumé" { 6000 } else { 3500 }, label == "résumé"),
         char_count: text.chars().count(),
         byte_count,
         token_estimate: ((byte_count as u64) + 2) / 3,
@@ -684,12 +722,12 @@ fn build_fit(state: &InterviewState, model: Option<&ModelInfo>) -> ContextFitSum
     let resume_tokens = state
         .resume
         .as_ref()
-        .map(|resume| resume.document.token_estimate)
+        .map(|resume| ((resume.document.summary_text.len() as u64) + 2) / 3)
         .unwrap_or(0);
     let jd_tokens = state
         .job_description
         .as_ref()
-        .map(|document| document.token_estimate)
+        .map(|document| ((document.summary_text.len() as u64) + 2) / 3)
         .unwrap_or(0);
     let combined_tokens = resume_tokens.saturating_add(jd_tokens);
     let model_response_allowance = model
@@ -746,7 +784,7 @@ fn build_fit(state: &InterviewState, model: Option<&ModelInfo>) -> ContextFitSum
             (
                 ContextFitStatus::Fits,
                 format!(
-                    "Estimated résumé and job description: {combined_tokens} tokens. This model leaves {available} tokens after the {response_allowance}-token response allowance and {safety_margin}-token safety margin."
+                    "Estimated résumé and job description summaries: {combined_tokens} tokens. This model leaves {available} tokens after the {response_allowance}-token response allowance and {safety_margin}-token safety margin."
                 ),
             )
         }

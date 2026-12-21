@@ -211,6 +211,12 @@ pub fn list_sources() -> AudioSourceCatalog {
     }
 }
 
+pub fn default_output_source_id() -> Result<String, CaptureStartError> {
+    default_output_uid().map(|uid| format!("mac-output:{uid}")).ok_or_else(|| {
+        CaptureStartError::new(CaptureErrorKind::SourceUnavailable, "No default speaker is available.")
+    })
+}
+
 pub fn resolve_source(source_id: &str) -> Result<ResolvedSource, CaptureStartError> {
     if unsafe { im_macos_tap_supported() == 0 } {
         return Err(CaptureStartError::new(

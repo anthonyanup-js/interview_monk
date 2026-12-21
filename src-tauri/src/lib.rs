@@ -13,7 +13,13 @@ mod documents;
 mod glossary;
 mod interview;
 mod listening;
+mod metrics;
 mod profile;
+mod screenshot;
+#[cfg(target_os = "macos")]
+mod screenshot_macos;
+#[cfg(target_os = "windows")]
+mod screenshot_windows;
 mod session;
 mod setup;
 mod shortcuts;
@@ -106,7 +112,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let capture_protection = capture::apply_capture_protection(&window);
-    let app_id = app.config().identifier.clone();
+    // Keep existing local profiles and saved keys under their original storage name.
+    let app_id = "com.ej-anthony_anup.interview_monk".to_string();
     app.manage(AppState::new(
         app_id,
         product_name.clone(),
@@ -205,6 +212,17 @@ pub fn run() {
             commands::send_queued_automatic,
             commands::clear_queued_automatic,
             commands::merge_and_regenerate,
+            commands::list_screen_sources,
+            commands::begin_screenshot,
+            commands::capture_screenshot,
+            commands::capture_top_screenshot,
+            commands::cancel_screenshot,
+            commands::remove_screenshot,
+            commands::discard_session_media,
+            commands::get_screenshot_preview,
+            commands::sync_session_clock,
+            commands::ack_ui_render,
+            commands::set_question_missed,
             commands::quit_app
         ])
         .on_window_event(|window, event| {

@@ -9,6 +9,8 @@ use tokio::sync::mpsc;
 mod audio_macos;
 #[cfg(target_os = "windows")]
 mod audio_windows;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod audio_microphone;
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 pub const CHUNK_BYTES: usize = 2_560;
@@ -18,6 +20,7 @@ pub const CHUNK_BYTES: usize = 2_560;
 pub enum AudioSourceKind {
     Process,
     OutputDevice,
+    Microphone,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -44,6 +47,7 @@ pub struct AudioSourceCatalog {
 
 #[derive(Clone, Debug)]
 pub enum PlatformSource {
+    Microphone,
     WindowsProcess {
         pid: u32,
         creation_time: u64,
@@ -198,10 +202,14 @@ impl CaptureSession {
 }
 
 #[cfg(target_os = "windows")]
-pub use audio_windows::{list_sources, resolve_source, start_capture, verify_source};
+pub use audio_windows::list_sources;
+#[cfg(target_os = "windows")]
+use audio_windows as platform_audio;
 
 #[cfg(target_os = "macos")]
-pub use audio_macos::{list_sources, resolve_source, start_capture, verify_source};
+pub use audio_macos::list_sources;
+#[cfg(target_os = "macos")]
+use audio_macos as platform_audio;
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn list_sources() -> AudioSourceCatalog {
@@ -218,6 +226,45 @@ pub fn list_sources() -> AudioSourceCatalog {
         apps: Vec::new(),
         devices: Vec::new(),
     }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn resolve_source(source_id: &str) -> Result<ResolvedSource, CaptureStartError> {
+    if source_id == "microphone" {
+        audio_microphone::verify()?;
+        return Ok(ResolvedSource {
+            summary: AudioSourceSummary {
+                id: source_id.to_string(), kind: AudioSourceKind::Microphone,
+                name: "Microphone".to_string(), detail: Some("Default microphone".to_string()),
+                is_call_app: false,
+            },
+            platform: PlatformSource::Microphone,
+        });
+    }
+    if source_id == "speaker" {
+        let id = platform_audio::default_output_source_id()?;
+        let mut resolved = platform_audio::resolve_source(&id)?;
+        resolved.summary.id = source_id.to_string();
+        resolved.summary.name = "Speaker".to_string();
+        return Ok(resolved);
+    }
+    platform_audio::resolve_source(source_id)
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn verify_source(source: &ResolvedSource) -> Result<(), String> {
+    if matches!(source.platform, PlatformSource::Microphone) {
+        return audio_microphone::verify().map_err(|error| error.message);
+    }
+    platform_audio::verify_source(source)
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn start_capture(source: ResolvedSource) -> Result<CaptureSession, CaptureStartError> {
+    if matches!(source.platform, PlatformSource::Microphone) {
+        return audio_microphone::start_capture();
+    }
+    platform_audio::start_capture(source)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -415,3 +462,23 @@ fn normalize_level(rms: f32) -> f32 {
     ((db + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
+
+#[cfg(test)]
+mod pcm_tests {
+    use super::*;
+
+    #[test]
+    fn converts_stereo_input_to_fixed_pcm_chunks() {
+        let mut processor = PcmProcessor::new(48_000, 2, SampleFormat::I16);
+        let mut input = Vec::new();
+        for _ in 0..4_000 {
+            input.extend_from_slice(&16_384i16.to_le_bytes());
+            input.extend_from_slice(&16_384i16.to_le_bytes());
+        }
+        let mut chunks = Vec::new();
+        processor.push_bytes(&input, &mut chunks);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].0.len(), CHUNK_BYTES);
+        assert!(chunks[0].1 > 0.0);
+    }
+}
