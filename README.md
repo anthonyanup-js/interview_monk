@@ -8,7 +8,7 @@ Interview Monk is a desktop assistant for practicing interviews. Type a question
 - Type messages or listen through your microphone or computer speakers.
 - See live transcripts in chat. Each finalized transcript is sent automatically.
 - Read answers as they appear.
-- Send a new question while an answer is streaming. The old answer stops, and its question stays in the chat and context.
+- Keep speaking while an answer streams. Finished transcripts wait their turn in chat.
 - Attach a screenshot of the topmost other window for a question.
 
 ## Before you start
@@ -79,14 +79,15 @@ The first launch can take a while as Rust downloads and builds dependencies. The
 4. Choose the model you want to use. For OpenRouter, the app requests that model ID and stops a response if OpenRouter reports a different model.
 5. Choose **Technical** or **HR**.
 6. Paste your résumé and job description, or choose a TXT, text-based PDF, or DOCX file for each. Review both previews and confirm them.
-7. Review the setup summary and select **Start manual chat**.
+7. Review the setup summary and select **Start session**.
 
 ## Use the chat
 
 - **Type a question** in the message box and select **Send** or press Enter. Use Shift+Enter for a new line.
 - **Listen to audio** by choosing **Microphone** or **Speaker**, then selecting **Start listening**. Allow microphone or system audio access if your computer asks. Speaker captures the default system output, which may include sounds from other apps.
-- **Watch the transcript** appear in chat. When a spoken turn ends, it is sent to the selected answer model automatically.
-- **Send another question** while an answer is streaming to stop the previous response and start the new one. The earlier question remains available as context.
+- **Watch the transcript** appear in chat. Every finished transcript, including greetings and statements, goes to your selected model. If an answer is in progress, transcripts wait in the order you spoke them.
+- **Cancel answer** or press **Esc** to stop the current reply and move to the next queued transcript.
+- **Send a typed question** while an answer is streaming to stop the previous response and start the new one. The earlier question remains available as context.
 - **Use Screenshot** to capture the topmost other window. Review the preview before sending it with your message.
 - Select **Stop listening** to stop audio capture, or **End** to end the session.
 

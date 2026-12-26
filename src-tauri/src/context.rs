@@ -723,8 +723,9 @@ fn build_variant(
     // Keep interrupted questions available even when no answer completed or
     // the history is compacted. Partial answers are not confirmed context.
     let mut interrupted: Vec<&QuestionRecord> = session.questions.iter().rev()
-        .filter(|entry| entry.attempts.last().is_some_and(|attempt| attempt.status == AttemptStatus::Stopped))
-        .take(4)
+        .filter(|entry| entry.attempts.last().is_some_and(|attempt| matches!(attempt.status, AttemptStatus::Stopped | AttemptStatus::Starting | AttemptStatus::Streaming)))
+        .filter(|entry| interview_context || entry.topic_id == question.topic_id)
+        .take(trim.recent_count.max(1))
         .collect();
     interrupted.reverse();
     for entry in interrupted {

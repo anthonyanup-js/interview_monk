@@ -432,6 +432,7 @@ pub struct Session {
     pub cache: ContextCache,
     pub transports: HashMap<AnswerProvider, CachedTransport>,
     pub grounding_conflict_ack: Option<String>,
+    pub transcript_queue_paused: bool,
     pub automation_held: bool,
     pub metrics: MetricsState,
     pub screenshot: Option<PendingScreenshot>,
@@ -2449,7 +2450,7 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
         records: Vec::new(),
         code_language_preference: None,
         response_override: ResponseMode::Auto,
-        prefer_low_latency: false,
+        prefer_low_latency: copy.provider == AnswerProvider::OpenRouter,
         gemini_thinking: GeminiThinkingSetting::ProviderDefault,
         active_answer: None,
         revision: 0,
@@ -2466,6 +2467,7 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
         cache: ContextCache::default(),
         transports: HashMap::new(),
         grounding_conflict_ack: None,
+        transcript_queue_paused: false,
         automation_held: false,
         metrics: MetricsState::default(),
         screenshot: None,
@@ -2636,13 +2638,20 @@ pub fn remove_screenshot(
     Ok(snapshot_of(session))
 }
 
-pub fn discard_session_media(state: &AppState, session_id: u64) -> Result<SessionSnapshot, String> {
+pub fn set_session_paused(state: &AppState, session_id: u64, paused: bool) -> Result<SessionSnapshot, String> {
     let mut store = lock_store(state);
     let Some(session) = store.active.as_mut() else {
         return Err("No active session.".to_string());
     };
     if session.id != session_id {
         return Err("The session changed before the screenshot could be cleared.".to_string());
+    }
+    session.transcript_queue_paused = paused;
+    if !paused {
+        return Ok(snapshot_of(session));
+    }
+    if let Some(active) = &session.active_answer {
+        let _ = active.cancel_tx.send(true);
     }
     let had_media = session.screenshot.is_some()
         || session.screenshot_capture_open
@@ -2939,6 +2948,16 @@ pub(crate) fn prepare_dispatch_locked(
     input: DispatchInput,
     sink: AnswerSink,
 ) -> Result<PreparedQuestion, String> {
+    prepare_message_locked(session, session_id, input, sink, false)
+}
+
+pub(crate) fn prepare_message_locked(
+    session: &mut Session,
+    session_id: u64,
+    input: DispatchInput,
+    sink: AnswerSink,
+    replace_current: bool,
+) -> Result<PreparedQuestion, String> {
     let DispatchInput {
         text,
         speech_draft_id,
@@ -3026,7 +3045,7 @@ pub(crate) fn prepare_dispatch_locked(
             return Err("This request was already sent.".to_string());
         }
     }
-    if session.active_answer.is_some() {
+    if !replace_current && session.active_answer.is_some() {
         return Err("Abort the current answer before sending another question.".to_string());
     }
     let approved_at = metrics::session_now_ms(session);
@@ -3291,6 +3310,10 @@ pub(crate) fn prepare_dispatch_locked(
         listening::remove_draft_for_submission(session, draft_id)?;
     }
 
+    // Commit the replacement only after validation and context construction succeed.
+    if replace_current {
+        retire_active_attempt(session, "Stopped when a new message was sent.");
+    }
     session.next_question_seq = question_seq;
     session.next_attempt_seq = attempt_seq;
     session.next_record_seq = record_seq;
@@ -3592,11 +3615,6 @@ pub fn send_question(
     let prepared = {
         let mut store = lock_store(state);
         let session = session_mut(&mut store, session_id, Some(base_revision))?;
-        if options.replace_current && session.active_answer.is_some() {
-            validate_question_text(&text)?;
-            retire_active_attempt(session, "Stopped when a new message was sent.");
-            bump_revision(session);
-        }
         let timing = if screenshot_revision.is_some() {
             DispatchTimingInput::for_screenshot()
         } else {
@@ -3617,9 +3635,14 @@ pub fn send_question(
             timing,
             screenshot_revision,
         };
-        prepare_dispatch_locked(session, session_id, input, sink.clone())?
+        prepare_message_locked(session, session_id, input, sink.clone(), options.replace_current)?
     };
-    finish_prepared(app, state, prepared, sink)
+    let local_reply = prepared.task.is_none() && prepared.outcome.status == SendStatus::Accepted;
+    let outcome = finish_prepared(app, state, prepared, sink)?;
+    if local_reply {
+        automation::dispatch_transcripts(app, session_id);
+    }
+    Ok(outcome)
 }
 
 pub fn send_question_from_send_now(
@@ -3881,12 +3904,6 @@ pub fn abort_answer(
             let _ = active.cancel_tx.send(true);
         }
         session.response_override = ResponseMode::Auto;
-        session.automation_held = true;
-        automation::invalidate_pending(
-            session,
-            "Answer was aborted; pending automatic work was invalidated. Review unsent speech before sending.",
-        );
-        bump_revision(session);
     }
     Ok(())
 }

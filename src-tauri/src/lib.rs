@@ -218,7 +218,7 @@ pub fn run() {
             commands::capture_top_screenshot,
             commands::cancel_screenshot,
             commands::remove_screenshot,
-            commands::discard_session_media,
+            commands::set_session_paused,
             commands::get_screenshot_preview,
             commands::sync_session_clock,
             commands::ack_ui_render,

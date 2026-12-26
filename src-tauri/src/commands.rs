@@ -1077,12 +1077,17 @@ pub fn remove_screenshot(
 }
 
 #[tauri::command]
-pub fn discard_session_media(
+pub fn set_session_paused(
     app: AppHandle,
+    paused: bool,
     session_id: u64,
 ) -> Result<SessionSnapshot, String> {
     let state = app.state::<AppState>();
-    session::discard_session_media(state.inner(), session_id)
+    let snapshot = session::set_session_paused(state.inner(), session_id, paused)?;
+    if !paused {
+        crate::automation::dispatch_transcripts(&app, session_id);
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]

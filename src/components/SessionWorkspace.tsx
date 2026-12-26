@@ -105,10 +105,15 @@ export function SessionWorkspace({
     setDraft(value);
   }, []);
 
+  const fullRevision = useRef(snapshot.revision);
   const applySnapshot = useCallback((next: SessionSnapshot) => {
     const current = snapshotRef.current;
-    if (next.sessionId !== current.sessionId || next.revision < current.revision) {
+    if (next.sessionId !== current.sessionId || next.revision < fullRevision.current) {
       return;
+    }
+    fullRevision.current = next.revision;
+    if (next.listening.sequence < current.listening.sequence) {
+      next = { ...next, listening: current.listening, revision: Math.max(next.revision, current.revision) };
     }
     snapshotRef.current = next;
     setSnapshot(next);
@@ -143,7 +148,7 @@ export function SessionWorkspace({
       delta: string,
     ) => {
       const current = snapshotRef.current;
-      if (current.sessionId !== sessionId) {
+      if (current.sessionId !== sessionId || current.activeAttemptId !== attemptId) {
         return;
       }
       let found = false;
@@ -180,6 +185,7 @@ export function SessionWorkspace({
   const handleChannelEvent = useCallback(
     (event: AnswerChannelEvent) => {
       if (event.type === "accepted") {
+        setAborting(false);
         applySnapshot(event.snapshot);
         if (event.snapshot.screenshot === null) {
           screenshotSeqRef.current += 1;
@@ -187,12 +193,6 @@ export function SessionWorkspace({
           screenshotBusyRef.current = false;
           setScreenshotPreviewUrl(null);
           setScreenshotBusy(false);
-        }
-        if (pausedRef.current && event.snapshot.activeAttemptId) {
-          void invoke<void>("abort_answer", {
-            sessionId: event.snapshot.sessionId,
-            attemptId: event.snapshot.activeAttemptId,
-          }).catch(() => {});
         }
         return;
       }
@@ -438,14 +438,6 @@ export function SessionWorkspace({
     } catch (caught: unknown) {
       setError(errorText(caught, "Message failed to send."));
     } finally {
-      if (current.activeAttemptId) {
-        try {
-          const fresh = await invoke<SessionSnapshot | null>("get_session_snapshot");
-          if (fresh) applySnapshot(fresh);
-        } catch {
-          // Session events will keep the view current.
-        }
-      }
       sendingRef.current = false;
       setSending(false);
     }
@@ -632,7 +624,8 @@ export function SessionWorkspace({
       setScreenshotPreviewUrl(null);
       setScreenshotBusy(false);
       const current = snapshotRef.current;
-      void invoke<SessionSnapshot>("discard_session_media", {
+      void invoke<SessionSnapshot>("set_session_paused", {
+        paused: true,
         sessionId: current.sessionId,
       })
         .then((next) => {
@@ -641,12 +634,6 @@ export function SessionWorkspace({
           }
         })
         .catch(() => {});
-      if (current.activeAttemptId) {
-        void invoke<void>("abort_answer", {
-          sessionId: current.sessionId,
-          attemptId: current.activeAttemptId,
-        }).catch(() => {});
-      }
       if (listeningActive(current.listening)) {
         void invoke<ListeningSnapshot | null>("stop_listening", {
           sessionId: current.sessionId,
@@ -692,12 +679,14 @@ export function SessionWorkspace({
 
   const listening = snapshot.listening;
   const isListeningActive = listeningIsActive;
+  const canListen = listening.deepgramConfigured && !listening.manualMode;
   const active = activeAttemptId(snapshot) !== null;
   const pendingScreenshot = snapshot.screenshot;
   const screenshotBlocksSend =
     pendingScreenshot !== null &&
     (!pendingScreenshot.compatible || screenshotPreviewUrl === null);
   const latestDrafts = listening.drafts;
+  const queued = latestDrafts.filter((item) => !item.held && item.detectedRoute === "final_transcript");
   const liveTranscript = listening.liveTurn?.transcript.trim() ?? "";
 
   return (
@@ -707,37 +696,39 @@ export function SessionWorkspace({
           {snapshot.model.name}
         </div>
         <div className="simple-chat-header-actions">
-          <select
-            className="text-input select-input simple-source-select"
-            aria-label="Audio source"
-            title="Microphone uses the default input. Speaker captures the default system output."
-            value={listening.selectedSourceId === "microphone" ? "microphone" : "speaker"}
-            disabled={isListeningActive || sourceBusy}
-            onChange={(event) => {
-              const value = event.currentTarget.value;
-              if (value) {
-                void handleSelectSource(value);
-              }
-            }}
-          >
-            <option value="microphone">Microphone</option>
-            <option value="speaker">Speaker</option>
-          </select>
-          <button
-            type="button"
-            className={`simple-listen-toggle${isListeningActive ? " is-on" : ""}`}
-            aria-pressed={isListeningActive}
-            disabled={ending || listeningBusy}
-            onClick={() => {
-              void handleToggleListening();
-            }}
-          >
-            {listeningBusy
-              ? "Please wait…"
-              : isListeningActive
-                ? "Stop listening"
-                : "Start listening"}
-          </button>
+          {canListen && (<>
+            <select
+              className="text-input select-input simple-source-select"
+              aria-label="Audio source"
+              title="Microphone uses the default input. Speaker captures the default system output."
+              value={listening.selectedSourceId === "microphone" ? "microphone" : "speaker"}
+              disabled={isListeningActive || sourceBusy || listeningBusy || ending}
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                if (value) {
+                  void handleSelectSource(value);
+                }
+              }}
+            >
+              <option value="microphone">Microphone</option>
+              <option value="speaker">Speaker</option>
+            </select>
+            <button
+              type="button"
+              className={`simple-listen-toggle${isListeningActive ? " is-on" : ""}`}
+              aria-pressed={isListeningActive}
+              disabled={ending || listeningBusy || sourceBusy}
+              onClick={() => {
+                void handleToggleListening();
+              }}
+            >
+              {listeningBusy
+                ? "Please wait…"
+                : isListeningActive
+                  ? "Stop listening"
+                  : "Start listening"}
+            </button>
+          </>)}
           <button
             type="button"
             className="secondary-button simple-end-button"
@@ -763,10 +754,9 @@ export function SessionWorkspace({
                   ? "Stopping…"
                   : "Listening"}
           </span>
-          <span className="simple-automation-status">Auto-send on</span>
-          {liveTranscript.length > 0 ? (
-            <span className="simple-live-transcript">{liveTranscript}</span>
-          ) : null}
+          {listening.state === "listening" && listening.automation.autoSend && (
+            <span className="simple-automation-status">Auto-send on</span>
+          )}
         </div>
       ) : null}
 
@@ -787,11 +777,11 @@ export function SessionWorkspace({
           }}
         >
           <div className="session-column simple-chat-column">
-            {snapshot.questions.length === 0 ? (
+            {!snapshot.questions.length && !liveTranscript && !latestDrafts.length ? (
               <div className="simple-chat-empty">
                 <strong>Your interview workspace</strong>
-                <p>Choose Microphone or Speaker and start listening. Finalized speech is sent automatically.</p>
-                <p>You can also type a question below.</p>
+                {canListen && <p>Choose Microphone or Speaker and start listening. Finalized speech is sent automatically.</p>}
+                <p>Type a question and press Enter to send.</p>
               </div>
             ) : null}
             {snapshot.questions.map((question) => {
@@ -865,9 +855,11 @@ export function SessionWorkspace({
                 <div className="simple-user-message">
                   <div className="simple-user-text">{speechDraft.text}</div>
                   <span className="simple-screenshot-note">
-                    {speechDraft.held ? speechDraft.heldReason ?? "Speech needs review" : "Waiting to send"}
+                    {speechDraft.held ? speechDraft.heldReason ?? "Speech needs review" : queued.includes(speechDraft)
+                      ? `Queued ${queued.indexOf(speechDraft) + 1} of ${queued.length}`
+                      : "Unfinished speech"}
                   </span>
-                  {speechDraft.held ? (
+                  {!queued.includes(speechDraft) ? (
                     <>
                       <button type="button" className="text-button" onClick={() => { void useSpeechDraft(speechDraft); }}>Edit</button>
                       <button type="button" className="text-button" onClick={() => { void discardSpeechDraft(speechDraft.id); }}>Dismiss</button>
@@ -887,12 +879,6 @@ export function SessionWorkspace({
           </div>
         </div>
       </div>
-
-      {listening.automation.queued ? (
-        <div className="simple-queued" role="status">
-          Queued: {listening.automation.queued.preview}
-        </div>
-      ) : null}
 
       <div
         className="composer simple-composer"
@@ -957,7 +943,7 @@ export function SessionWorkspace({
           className="text-input composer-input simple-composer-input"
           value={draft}
           rows={2}
-          placeholder="Message…"
+          placeholder={active ? "Send a new question to stop this answer…" : "Ask a question…"}
           aria-label="Message"
           autoComplete="off"
           autoCapitalize="off"
@@ -1005,8 +991,8 @@ export function SessionWorkspace({
               {screenshotBusy ? "Screenshot…" : "Screenshot"}
             </button>
             {active ? (
-              <button type="button" className="secondary-button" disabled={aborting} onClick={handleAbort}>
-                {aborting ? "Stopping…" : "Stop"}
+              <button type="button" className="secondary-button" disabled={aborting} title="Cancel the current answer (Esc)" onClick={handleAbort}>
+                {aborting ? "Canceling…" : "Cancel answer"}
               </button>
             ) : null}
             <button
@@ -1030,14 +1016,24 @@ export function SessionWorkspace({
         >
           <div className="session-paused-card">
             <h2 id="session-paused-title">Session paused</h2>
+            {error && <p role="alert">{error}</p>}
             <p className="setup-note">
               Listening was stopped, active answers were canceled, and screenshots were
-              cleared. Resume explicitly to continue.
+              cleared. Queued transcripts will continue when you resume.
             </p>
             <button
               type="button"
               className="primary-button"
-              onClick={() => {
+              onClick={async () => {
+                try {
+                  const next = await invoke<SessionSnapshot>("set_session_paused", {
+                    sessionId: snapshotRef.current.sessionId, paused: false,
+                  });
+                  applySnapshot(next);
+                } catch (caught) {
+                  setError(errorText(caught, "Could not resume the session."));
+                  return;
+                }
                 pausedRef.current = false;
                 setPaused(false);
                 window.setTimeout(() => composerRef.current?.focus(), 0);

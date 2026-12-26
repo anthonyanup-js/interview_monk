@@ -395,7 +395,11 @@ pub(crate) fn add_draft_full(
     let next = session.listening.next_draft_seq.wrapping_add(1).max(1);
     session.listening.next_draft_seq = next;
     let draft_id = format!("S{next}");
-    let suggestions = glossary::suggestions_for(cleaned, &session.glossary);
+    let suggestions = if detected_route.as_deref() == Some("final_transcript") {
+        Vec::new()
+    } else {
+        glossary::suggestions_for(cleaned, &session.glossary)
+    };
     session.listening.drafts.push(SpeechDraft {
         id: draft_id.clone(),
         text: cleaned.to_string(),
@@ -478,7 +482,7 @@ pub fn handle_turn_info(
     connection_generation: u64,
     turn: TurnInfo,
 ) {
-    let mut effects: Vec<automation::AutomationEffect> = Vec::new();
+    let finalized = turn.event == TurnEvent::EndOfTurn;
     let payload = {
         let state = app.state::<AppState>();
         let mut store = lock_store(state.inner());
@@ -500,6 +504,9 @@ pub fn handle_turn_info(
                 }
             }
             session.listening.last_sequence_id = Some(sequence_id);
+        }
+        if !finalized && session.listening.committed_turns.contains(&(connection_generation, turn.turn_index)) {
+            return;
         }
         match turn.event {
             TurnEvent::EndOfTurn => {
@@ -629,56 +636,17 @@ pub fn handle_turn_info(
                     session.listening.automation.group = None;
                 }
                 // Final transcripts are dispatched directly. No external decision model is called.
-                let eligible = false;
                 session.listening.live_turn = Some(LiveSpeechTurn {
                     connection_generation,
                     turn_index: turn.turn_index,
                     event: turn.event.as_str().to_string(),
                     transcript: turn.transcript.clone(),
-                    automation_eligible: eligible,
+                    automation_eligible: false,
                 });
-                match turn.event {
-                    TurnEvent::Update => {
-                        if eligible {
-                            automation::on_live_update(
-                                session,
-                                connection_generation,
-                                turn.turn_index,
-                                turn.transcript.as_str(),
-                                true,
-                            );
-                        }
-                    }
-                    TurnEvent::EagerEndOfTurn => {
-                        if eligible {
-                            effects.extend(automation::on_eager(
-                                session,
-                                connection_generation,
-                                turn.turn_index,
-                                turn.transcript.as_str(),
-                            ));
-                        }
-                    }
-                    TurnEvent::TurnResumed => {
-                        let reservation_failed = automation::fail_reservation_on_resume(
-                            session,
-                            connection_generation,
-                            turn.turn_index,
-                        );
-                        if eligible {
-                            effects.extend(automation::on_turn_resumed(
-                                session,
-                                connection_generation,
-                                turn.turn_index,
-                                turn.transcript.as_str(),
-                            ));
-                        }
-                        if reservation_failed {
-                            bump_revision(session);
-                        }
-                    }
-                    TurnEvent::StartOfTurn => {}
-                    TurnEvent::EndOfTurn => {}
+                if turn.event == TurnEvent::TurnResumed
+                    && automation::fail_reservation_on_resume(session, connection_generation, turn.turn_index)
+                {
+                    bump_revision(session);
                 }
                 session.listening.touch();
                 build_payload(session)
@@ -686,36 +654,9 @@ pub fn handle_turn_info(
         }
     };
     emit_listening(app, payload);
-    automation::run_effects(app, effects);
-    automation::dispatch_transcripts(app, session_id);
-}
-
-fn update_level(
-    app: &AppHandle,
-    session_id: u64,
-    generation: u64,
-    connection_generation: u64,
-    level: f32,
-) {
-    let payload = {
-        let state = app.state::<AppState>();
-        let mut store = lock_store(state.inner());
-        let Some(session) = store.active.as_mut() else {
-            return;
-        };
-        if session.id != session_id
-            || session.listening.generation != generation
-            || session.listening.connection_generation != connection_generation
-            || !session.listening.desired
-            || session.listening.kind != ListeningStateKind::Listening
-        {
-            return;
-        }
-        session.listening.audio_level = level.clamp(0.0, 1.0);
-        session.listening.touch();
-        build_payload(session)
-    };
-    emit_listening(app, payload);
+    if finalized {
+        automation::dispatch_transcripts(app, session_id);
+    }
 }
 
 fn begin_connection(
@@ -742,6 +683,7 @@ fn begin_connection(
         .wrapping_add(1)
         .max(1);
     session.listening.connection_generation = next;
+    session.listening.committed_turns.clear();
     session.listening.last_sequence_id = None;
     session.listening.live_turn = None;
     session.listening.audio_level = 0.0;
@@ -769,6 +711,7 @@ fn mark_listening(
             return false;
         }
         session.listening.kind = ListeningStateKind::Listening;
+        session.listening.gap = false;
         session.listening.error = None;
         session.listening.audio_level = 0.0;
         metrics::note_listening_connection_started(session);
@@ -811,12 +754,14 @@ fn on_retry_scheduled(
                 .max(1);
             session.listening.gap = true;
             let preserve_reason = "An audio gap interrupted this speech. Review, edit, or send it manually.";
+            let resume_auto_send = session.listening.automation.auto_send;
             let involved = automation::preserve_on_stop(
                 session,
                 SpeechDraftOrigin::Gap,
                 true,
                 preserve_reason,
             );
+            session.listening.automation.auto_send = resume_auto_send;
             if !involved {
                 let held = hold_live_turn(session, SpeechDraftOrigin::Gap, true, true);
                 if held.is_some() {
@@ -1735,8 +1680,6 @@ async fn run_listening_task(
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let _ = ping_interval.tick().await;
         let mut last_pong = Instant::now();
-        let mut last_level_emit = Instant::now();
-        let mut last_level_value = 0.0f32;
         let mut capture_events = capture.events;
 
         let end_reason = loop {
@@ -1787,16 +1730,9 @@ async fn run_listening_task(
                 }
                 event = capture_events.recv() => {
                     match event {
-                        Some(CaptureEvent::Chunk { pcm, level }) => {
+                        Some(CaptureEvent::Chunk { pcm, .. }) => {
                             if !runtime.audio_gate.load(Ordering::SeqCst) {
                                 continue;
-                            }
-                            if last_level_emit.elapsed() >= Duration::from_millis(100)
-                                || (level - last_level_value).abs() >= 0.15
-                            {
-                                update_level(&app, session_id, generation, connection_generation, level);
-                                last_level_emit = Instant::now();
-                                last_level_value = level;
                             }
                             let audio_sent = tokio::time::timeout(
                                 Duration::from_secs(2),

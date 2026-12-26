@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 use crate::catalog::{AnswerProvider, ModelInfo};
 use crate::metrics::{self, ProviderUsage};
 
-pub const FIRST_TEXT_DEADLINE: Duration = Duration::from_secs(5);
+pub const FIRST_TEXT_DEADLINE: Duration = Duration::from_secs(25);
 pub const INACTIVITY_DEADLINE: Duration = Duration::from_secs(8);
 
 const OPENROUTER_CHAT_URL: &str = "https://openrouter.ai/api/v1/chat/completions";

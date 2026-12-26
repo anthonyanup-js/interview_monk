@@ -1207,7 +1207,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
               void handleStartSession();
             }}
           >
-            {startBusy ? "Starting..." : "Start manual chat"}
+            {startBusy ? "Starting..." : "Start session"}
           </button>
           <p className="setup-note">
             {fitNeedsAction
@@ -1308,8 +1308,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
             manual chat instead.
           </p>
           <div className="data-flow-note">
-            <strong>Data flow:</strong> While listening is active, audio from the selected app or
-            explicitly selected output device plus chosen language settings is sent to Deepgram.
+            <strong>Data flow:</strong> While listening is active, Deepgram transcribes the selected microphone or speaker audio.
           </div>
           <CredentialField
             key={`deepgram-${snapshot.profile.profileKey}-${snapshot.setupGeneration}`}
@@ -1374,7 +1373,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
           <p className="setup-profile-bar">Profile: {snapshot.profile.displayName}</p>
           <h1 id="provider-title">Answer provider</h1>
           <p className="setup-copy">
-            Choose where approved answer requests will go. Keys are stored in this login's OS
+            Choose where answer requests will go. Keys are stored in this login's OS
             credential vault.
           </p>
           <div className="provider-options" role="radiogroup" aria-label="Answer provider">
@@ -1407,7 +1406,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
           <div className="data-flow-note">
             <strong>Data flow:</strong> During model selection or explicit refresh,{" "}
             {providerLabel(providerChoice)} receives the model-list request and the saved key as
-            authorization. For each approved answer attempt, it receives interview type, answer
+            authorization. For each answer attempt, it receives interview type, answer
             settings, the current question, scoped history, and the scoped context described in
             Interview setup (reviewed résumé/JD text and corrections in Interview context, or only
             the active problem material in Problem only).

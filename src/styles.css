@@ -2863,13 +2863,6 @@ button {
   background-color: #2e9d67;
 }
 
-.simple-live-transcript {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--color-text);
-}
 
 .simple-inline-error {
   padding: 5px 12px;
@@ -2967,42 +2960,9 @@ button {
   font-size: 12px;
 }
 
-.simple-drafts {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 5px 10px;
-  border-top: 1px solid var(--color-divider);
-  background-color: var(--bg-panel);
-}
 
-.simple-draft {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--color-text);
-}
 
-.simple-draft-text {
-  min-width: 0;
-  flex: 1 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
-.simple-queued {
-  flex: 0 0 auto;
-  padding: 4px 10px;
-  border-top: 1px solid var(--color-divider);
-  font-size: 11px;
-  color: var(--color-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .simple-composer {
   padding: 8px 10px 9px;
@@ -3019,6 +2979,8 @@ button {
 }
 
 .simple-composer-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
   margin-left: auto;
 }
 
@@ -3107,29 +3069,6 @@ button {
   font-size: 15px;
   line-height: 1.65;
 }
-.simple-drafts {
-  padding: 8px 16px;
-}
-.simple-draft {
-  align-items: flex-start;
-}
-.simple-draft-content {
-  min-width: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-.simple-draft-text {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  overflow: visible;
-}
-.simple-draft-reason {
-  color: var(--color-muted);
-  font-size: 11px;
-  line-height: 1.4;
-}
 .simple-composer {
   padding: 12px 16px;
 }
@@ -3146,10 +3085,6 @@ button {
 .simple-automation-status {
   flex: 0 0 auto;
   font-weight: 600;
-}
-.simple-drafts {
-  max-height: 25vh;
-  overflow-y: auto;
 }
 
 .document-summary-preview {

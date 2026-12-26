@@ -3481,6 +3481,15 @@ pub fn build_automation_effects_noop() -> Vec<AutomationEffect> {
     Vec::new()
 }
 
+fn next_transcript(blocked: bool, drafts: &[listening::SpeechDraft]) -> Option<&listening::SpeechDraft> {
+    if blocked {
+        return None;
+    }
+    drafts.iter().find(|draft| {
+        !draft.held && draft.detected_route.as_deref() == Some("final_transcript")
+    })
+}
+
 /// Submit finalized speech in arrival order. Keep pending text visible in the
 /// session until the answer request has been accepted.
 pub fn dispatch_transcripts(app: &AppHandle, session_id: u64) {
@@ -3491,13 +3500,10 @@ pub fn dispatch_transcripts(app: &AppHandle, session_id: u64) {
         {
             let mut store = lock_store(state.inner());
             let Some(session) = store.active.as_mut().filter(|s| s.id == session_id) else { return; };
-            let Some(draft) = session.listening.drafts.iter()
-                .find(|d| d.detected_route.as_deref() == Some("final_transcript") && !d.held)
-                .cloned() else { return; };
-            if session.active_answer.is_some() {
-                session::retire_active_attempt(session, "Stopped when a new transcript was sent.");
-                bump_revision(session);
-            }
+            let Some(draft) = next_transcript(
+                session.transcript_queue_paused || session.active_answer.is_some(),
+                &session.listening.drafts,
+            ).cloned() else { return; };
             let sink = AnswerSink::events(app.clone());
             let input = DispatchInput {
                 text: draft.text.clone(), speech_draft_id: Some(draft.id.clone()),
@@ -3532,5 +3538,50 @@ pub fn dispatch_transcripts(app: &AppHandle, session_id: u64) {
             return;
         }
         return;
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+
+    fn draft(text: &str) -> listening::SpeechDraft {
+        listening::SpeechDraft {
+            id: text.into(),
+            text: text.into(),
+            origin: SpeechDraftOrigin::FinalTurn,
+            edited: false,
+            held: false,
+            gap: false,
+            suggestions: vec![],
+            held_reason: None,
+            hold_kind: None,
+            auto_generated: true,
+            reference_candidates: vec![],
+            merge_target_question_id: None,
+            merge_preview: None,
+            detected_route: Some("final_transcript".into()),
+            timing: DraftTiming::default(),
+        }
+    }
+
+    #[test]
+    fn speech_waits_for_active_answer_then_runs_in_arrival_order() {
+        let mut drafts = vec![draft("hello"), draft("explain indexing"), draft("thanks")];
+        for expected in ["hello", "explain indexing", "thanks"] {
+            assert!(next_transcript(true, &drafts).is_none());
+            assert_eq!(next_transcript(false, &drafts).unwrap().text, expected);
+            drafts.remove(0);
+        }
+        assert!(next_transcript(false, &drafts).is_none());
+    }
+
+    #[test]
+    fn review_and_partial_drafts_do_not_block_or_join_queue() {
+        let mut drafts = vec![draft("held"), draft("partial"), draft("ready")];
+        drafts[0].held = true;
+        drafts[1].detected_route = None;
+        assert_eq!(next_transcript(false, &drafts).unwrap().text, "ready");
+        assert!(next_transcript(false, &drafts[..2]).is_none());
     }
 }
