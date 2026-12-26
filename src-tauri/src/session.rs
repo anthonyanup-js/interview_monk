@@ -345,6 +345,9 @@ pub struct TopicSummary {
 #[derive(Clone, Debug)]
 pub struct RecapEntry {
     pub question_id: String,
+    pub attempt_id: String,
+    // Only a shortened entry depends on the remaining budget.
+    pub clipped_at: Option<u64>,
     pub text: String,
     pub tokens: u64,
 }
@@ -749,6 +752,7 @@ pub fn gemini_supports_lower_thinking(model: &ModelInfo) -> bool {
         && matches!(
             model.id.as_str(),
             "gemini-4-hydrogen"
+                | "gemini-3.1-flash-lite"
                 | "gemini-3.8-flash"
                 | "gemini-3.6-flash"
                 | "gemini-3.5-flash"
@@ -2115,6 +2119,9 @@ fn validate_reply_to_ids(
     new_question_id: &str,
     reply_to_ids: &[String],
 ) -> Result<(), String> {
+    if reply_to_ids.is_empty() {
+        return Ok(());
+    }
     let existing: HashMap<&str, &QuestionRecord> = session
         .questions
         .iter()
@@ -3363,7 +3370,9 @@ pub(crate) fn prepare_message_locked(
     });
 
     bump_context_revision(session);
-    context::refresh_cache(session);
+    // Starting a turn cannot change the completed answers in the recap.
+    // Refresh on valid completion or invalidation, outside the send path.
+    session.cache.context_revision = session.context_revision;
 
     let mut task_data: Option<(
         String,
@@ -4756,6 +4765,44 @@ pub(crate) struct PendingAnswerTask {
     pub sink: AnswerSink,
 }
 
+pub fn warm_answer_connection(app: AppHandle, snapshot: &SessionSnapshot) {
+    let (id, provider, revision) = (snapshot.session_id, snapshot.provider, snapshot.credential_revision);
+    tauri::async_runtime::spawn(async move {
+        if let Ok((transport, false)) = get_or_create_transport(&app, id, provider, revision).await {
+            // Establish TLS on the same pooled client without sending a key or a prompt.
+            let origin = match provider {
+                AnswerProvider::OpenRouter => "https://openrouter.ai/",
+                AnswerProvider::Gemini => "https://generativelanguage.googleapis.com/",
+            };
+            let _ = transport.client.head(origin).timeout(std::time::Duration::from_secs(3)).send().await;
+        }
+    });
+}
+
+fn simple_prompt(parts: &[String]) -> bool {
+    let Some((_, text)) = parts.last().and_then(|part| part.split_once('\n')) else { return false };
+    let text = text.trim().to_lowercase();
+    if text.contains(['\n', '`', ';']) || text.matches('?').count() > 1 {
+        return false;
+    }
+    text.len() <= 100 && ["hello", "hi", "what is ", "what are ", "define ", "who is ", "what does "]
+        .iter().any(|prefix| if prefix.ends_with(' ') { text.starts_with(prefix) } else { text == *prefix })
+        && !["code", "algorithm", "design", "prove", "implement", "complexity", "optimiz", "debug", "step by step", " my ", " your ", "resume", "résumé", "project", "experience", "sql query", "explain in detail"]
+            .iter().any(|term| text.contains(term))
+}
+
+fn answer_instructions(
+    model: &ModelInfo, parts: &[String], has_image: bool, code_only: bool,
+) -> &'static str {
+    let supports_short = model.provider == AnswerProvider::OpenRouter
+        || (model.provider == AnswerProvider::Gemini && model.id == "gemini-3.1-flash-lite");
+    if supports_short && !has_image && !code_only && simple_prompt(parts) {
+        context::SHORT_ANSWER_INSTRUCTIONS
+    } else {
+        TRUSTED_ANSWER_INSTRUCTIONS
+    }
+}
+
 async fn get_or_create_transport(
     app: &AppHandle,
     session_id: u64,
@@ -4807,6 +4854,9 @@ async fn get_or_create_transport(
     {
         return Err(AnswerErrorCode::Internal);
     }
+    if let Some(existing) = session.transports.get(&provider).filter(|c| c.credential_revision == credential_revision) {
+        return Ok((existing.transport.clone(), true));
+    }
     let transport = Arc::new(AnswerTransport {
         provider,
         credential_revision,
@@ -4852,6 +4902,7 @@ fn update_attempt_delta(
     let question = session
         .questions
         .iter_mut()
+        .rev()
         .find(|question| question.id == question_id)?;
     let attempt = question
         .attempts
@@ -5241,14 +5292,17 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
     let (outcome, measurements) = match transport_result {
         Ok((transport, connection_reused)) => {
             let pre_stream_ms = operation_started.elapsed().as_millis() as u64;
+            // Flash Lite took longer to start with explicit low thinking than
+            // with its default. Respect an explicit user setting, never force it.
             let lower_gemini_thinking = provider == AnswerProvider::Gemini
                 && gemini_thinking == GeminiThinkingSetting::Low
                 && gemini_supports_lower_thinking(&model);
+            let instructions = answer_instructions(&model, &parts, image.is_some(), code_only);
             let timeline = Arc::new(AnswerTimeline::new(session_started_at));
             let plan = AnswerPlan {
                 provider,
                 model,
-                system_instruction: TRUSTED_ANSWER_INSTRUCTIONS.to_string(),
+                system_instruction: instructions.to_string(),
                 parts,
                 prefer_low_latency,
                 lower_gemini_thinking,
@@ -5375,3 +5429,24 @@ async fn run_answer_task(app: AppHandle, task: PendingAnswerTask) {
         sink,
     );
 }
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+    #[test]
+    fn short_instructions_are_limited_to_simple_prompts() {
+        let simple = |text: &str| simple_prompt(&[format!("CURRENT_TASK\n{text}")]);
+        assert!(simple("What is a queue?"));
+        assert!(simple("Hello"));
+        assert!(simple("What is the difference between a stack and a queue?"));
+        assert!(!simple("What is my experience with Python?"));
+        assert!(!simple("What is a queue? Can you write one?"));
+        assert!(context::SHORT_ANSWER_INSTRUCTIONS.len() < TRUSTED_ANSWER_INSTRUCTIONS.len());
+        assert!(!simple("What is the time complexity of this algorithm?"));
+        assert!(!simple("Implement a queue"));
+    }
+}
+
+#[cfg(test)]
+#[path = "history_tests.rs"]
+mod history_tests;

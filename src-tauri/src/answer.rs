@@ -124,6 +124,7 @@ pub struct AnswerTransport {
 
 pub fn build_client() -> Result<reqwest::Client, AnswerErrorCode> {
     reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(180))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| AnswerErrorCode::Network)
@@ -1288,6 +1289,59 @@ fn with_stream_metrics(
     outcome
 }
 
+pub(crate) fn openrouter_request(
+    plan: &AnswerPlan,
+    transport: &AnswerTransport,
+) -> reqwest::RequestBuilder {
+    let image_data_url = plan.image.as_ref().map(|image| {
+        format!(
+            "data:{};base64,{}",
+            image.mime_type,
+            base64_encode(image.bytes.as_slice())
+        )
+    });
+    // A single text block preserves context order across upstream chat models.
+    let user_text = plan.parts.join("\n\n");
+    let content = if let Some(data_url) = image_data_url.as_deref() {
+        OpenRouterContent::Parts(vec![
+            OpenRouterPart::Text { text: user_text.as_str() },
+            OpenRouterPart::ImageUrl {
+                image_url: OpenRouterImageUrl { url: data_url },
+            },
+        ])
+    } else {
+        OpenRouterContent::Text(user_text.as_str())
+    };
+    let instruction = format!(
+        "{}\n\nThe selected model ID is {}. If asked which model is selected, report this ID. Do not claim a different model identity.",
+        plan.system_instruction, plan.model.id
+    );
+    let body = OpenRouterRequest {
+        model: plan.model.id.as_str(),
+        stream: true,
+        messages: vec![
+            OpenRouterMessage {
+                role: "system",
+                content: OpenRouterContent::Text(instruction.as_str()),
+            },
+            OpenRouterMessage {
+                role: "user",
+                content,
+            },
+        ],
+        provider: if plan.prefer_low_latency {
+            Some(OpenRouterProviderPreference { sort: "latency" })
+        } else {
+            None
+        },
+    };
+    transport
+        .client
+        .post(OPENROUTER_CHAT_URL)
+        .bearer_auth(transport.api_key.as_str())
+        .json(&body)
+}
+
 pub async fn stream_answer<F>(
     plan: AnswerPlan,
     transport: Arc<AnswerTransport>,
@@ -1322,53 +1376,7 @@ where
                     None,
                 );
             }
-            let image_data_url = plan.image.as_ref().map(|image| {
-                format!(
-                    "data:{};base64,{}",
-                    image.mime_type,
-                    base64_encode(image.bytes.as_slice())
-                )
-            });
-            // A single text block preserves context order across upstream chat models.
-            let user_text = plan.parts.join("\n\n");
-            let content = if let Some(data_url) = image_data_url.as_deref() {
-                OpenRouterContent::Parts(vec![
-                    OpenRouterPart::Text { text: user_text.as_str() },
-                    OpenRouterPart::ImageUrl {
-                        image_url: OpenRouterImageUrl { url: data_url },
-                    },
-                ])
-            } else {
-                OpenRouterContent::Text(user_text.as_str())
-            };
-            let instruction = format!(
-                "{}\n\nThe selected model ID is {}. If asked which model is selected, report this ID. Do not claim a different model identity.",
-                plan.system_instruction, plan.model.id
-            );
-            let body = OpenRouterRequest {
-                model: plan.model.id.as_str(),
-                stream: true,
-                messages: vec![
-                    OpenRouterMessage {
-                        role: "system",
-                        content: OpenRouterContent::Text(instruction.as_str()),
-                    },
-                    OpenRouterMessage {
-                        role: "user",
-                        content,
-                    },
-                ],
-                provider: if plan.prefer_low_latency {
-                    Some(OpenRouterProviderPreference { sort: "latency" })
-                } else {
-                    None
-                },
-            };
-            transport
-                .client
-                .post(OPENROUTER_CHAT_URL)
-                .bearer_auth(transport.api_key.as_str())
-                .json(&body)
+            openrouter_request(&plan, &transport)
         }
         AnswerProvider::Gemini => {
             if !valid_gemini_model_id(plan.model.id.as_str()) {
@@ -1970,6 +1978,18 @@ mod selected_model_tests {
         let body = serde_json::to_value(request).unwrap();
         assert_eq!(body["model"], "deepseek/deepseek-chat");
         assert!(body.get("models").is_none());
+    }
+
+    #[test]
+    fn selected_openrouter_stream_preserves_delta_order() {
+        let id = "deepseek/deepseek-chat";
+        let mut text = String::new();
+        for token in ["Cache", " hit"] {
+            let frame = serde_json::json!({"model": id, "choices":[{"delta":{"content":token}}]});
+            assert!(openrouter_model_matches(id, &frame));
+            text.push_str(&process_openrouter_event(&frame).text.unwrap());
+        }
+        assert_eq!(text, "Cache hit");
     }
 
     #[test]

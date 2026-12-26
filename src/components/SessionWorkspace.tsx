@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 import { AnswerMarkdown } from "./AnswerMarkdown";
 import type {
   AnswerChannelEvent,
+  AttemptTiming,
   ListeningChangedPayload,
   ListeningSnapshot,
   SendQuestionOutcome,
@@ -45,15 +46,30 @@ function listeningActive(listening: ListeningSnapshot): boolean {
   );
 }
 
+function responseTiming(timing: AttemptTiming) {
+  const first = timing.firstVisibleTextMs;
+  if (first == null) return null;
+  const received = timing.firstVisibleReceivedAtSessionMs;
+  const end = timing.estimatedLastWordEndSessionMs;
+  const seconds = (ms: number) => (ms / 1000).toFixed(2) + " s";
+  return (
+    <span className="response-timing">
+      First text {seconds(first)}
+      {received != null && end != null && received >= end
+        ? " · ~" + seconds(received - end) + " after speech" : ""}
+    </span>
+  );
+}
+
 function activeAttemptId(snapshot: SessionSnapshot): string | null {
   return snapshot.activeAttemptId;
 }
 
 function canRetryQuestion(
-  snapshot: SessionSnapshot,
+  active: boolean,
   question: SessionSnapshot["questions"][number],
 ): boolean {
-  if (snapshot.activeAttemptId || question.screenshot) {
+  if (active || question.screenshot) {
     return false;
   }
   const attempt = question.attempts[question.attempts.length - 1];
@@ -67,6 +83,83 @@ function canRetryQuestion(
     (attempt.status === "completed" && attempt.contextChanged)
   );
 }
+
+// Stream deltas only replace the active question. Keep older Markdown
+// and code blocks mounted without rendering every turn on every token.
+const ChatTurn = memo(function ChatTurn({
+  question, active, sending, handleRetry,
+}: {
+  question: SessionSnapshot["questions"][number];
+  active: boolean;
+  sending: boolean;
+  handleRetry: (questionId: string) => Promise<void>;
+}) {
+  const latestAttempt = question.attempts[question.attempts.length - 1];
+  const retryable = canRetryQuestion(active, question);
+  const status = latestAttempt?.status;
+  return (
+    <div className="simple-turn">
+      <div className="simple-user-message">
+        <div className="simple-user-text">{question.text}</div>
+        {question.screenshot ? (
+          <span className="simple-screenshot-note">
+            Screenshot no longer available
+          </span>
+        ) : null}
+      </div>
+      <div className="simple-assistant-message">
+        {!latestAttempt ? null : latestAttempt.origin === "local_notice" ? (
+          <div className="simple-assistant-text">{latestAttempt.text}</div>
+        ) : (
+          <>
+            {latestAttempt.text.length > 0 ? (
+              <AnswerMarkdown
+                text={latestAttempt.text}
+                completed={latestAttempt.status === "completed"}
+                questionId={question.id}
+                attemptId={latestAttempt.id}
+              />
+            ) : status === "starting" || status === "streaming" ? (
+              <p className="simple-thinking">Thinking…</p>
+            ) : null}
+            {status !== "completed" &&
+            status !== "starting" &&
+            status !== "streaming" ? (
+              <p
+                className={`simple-attempt-status${
+                  status === "failed" ? " is-error" : ""
+                }`}
+                role={status === "failed" ? "alert" : "status"}
+              >
+                {status === "stopped"
+                  ? "Stopped."
+                  : latestAttempt.message ??
+                    (status === "incomplete"
+                      ? "Incomplete response."
+                      : latestAttempt.text.length > 0
+                        ? "Incomplete response."
+                        : "Could not get an answer.")}
+              </p>
+            ) : null}
+            {status === "completed" && responseTiming(latestAttempt.timing)}
+            {retryable ? (
+              <button
+                type="button"
+                className="text-button simple-retry-button"
+                disabled={sending}
+                onClick={() => {
+                  void handleRetry(question.id);
+                }}
+              >
+                Retry
+              </button>
+            ) : null}
+          </>
+        )}
+      </div>
+    </div>
+  );
+});
 
 export function SessionWorkspace({
   initialSnapshot,
@@ -443,7 +536,7 @@ export function SessionWorkspace({
     }
   };
 
-  const handleRetry = async (questionId: string) => {
+  const handleRetry = useCallback(async (questionId: string) => {
     if (sendingRef.current || snapshotRef.current.activeAttemptId) {
       return;
     }
@@ -465,7 +558,7 @@ export function SessionWorkspace({
       sendingRef.current = false;
       setSending(false);
     }
-  };
+  }, [handleChannelEvent]);
 
   const handleSelectSource = async (sourceId: string) => {
     if (sourceBusyRef.current || listeningActive(snapshotRef.current.listening)) {
@@ -579,18 +672,18 @@ export function SessionWorkspace({
     }
   };
 
-  const discardSpeechDraft = async (draftId: string) => {
+  const updateSpeechDraft = async (draftId: string, prioritize = false) => {
     const current = snapshotRef.current;
     setError(null);
     try {
-      const next = await invoke<SessionSnapshot>("clear_speech_draft", {
+      const next = await invoke<SessionSnapshot>(prioritize ? "prioritize_transcript" : "clear_speech_draft", {
         sessionId: current.sessionId,
         draftId,
         baseRevision: current.revision,
       });
       applySnapshot(next);
     } catch (caught: unknown) {
-      setError(errorText(caught, "The speech draft could not be discarded."));
+      setError(errorText(caught, "The transcript changed. Please try again."));
     }
   };
 
@@ -784,87 +877,46 @@ export function SessionWorkspace({
                 <p>Type a question and press Enter to send.</p>
               </div>
             ) : null}
-            {snapshot.questions.map((question) => {
-              const latestAttempt = question.attempts[question.attempts.length - 1];
-              const retryable = canRetryQuestion(snapshot, question);
-              const status = latestAttempt?.status;
-              return (
-                <div className="simple-turn" key={question.id}>
-                  <div className="simple-user-message">
-                    <div className="simple-user-text">{question.text}</div>
-                    {question.screenshot ? (
-                      <span className="simple-screenshot-note">
-                        Screenshot no longer available
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="simple-assistant-message">
-                    {!latestAttempt ? null : latestAttempt.origin === "local_notice" ? (
-                      <div className="simple-assistant-text">{latestAttempt.text}</div>
-                    ) : (
-                      <>
-                        {latestAttempt.text.length > 0 ? (
-                          <AnswerMarkdown
-                            text={latestAttempt.text}
-                            completed={latestAttempt.status === "completed"}
-                            questionId={question.id}
-                            attemptId={latestAttempt.id}
-                          />
-                        ) : status === "starting" || status === "streaming" ? (
-                          <p className="simple-thinking">Thinking…</p>
-                        ) : null}
-                        {status !== "completed" &&
-                        status !== "starting" &&
-                        status !== "streaming" ? (
-                          <p
-                            className={`simple-attempt-status${
-                              status === "failed" ? " is-error" : ""
-                            }`}
-                            role={status === "failed" ? "alert" : "status"}
-                          >
-                            {status === "stopped"
-                              ? "Stopped."
-                              : latestAttempt.message ??
-                                (status === "incomplete"
-                                  ? "Incomplete response."
-                                  : latestAttempt.text.length > 0
-                                    ? "Incomplete response."
-                                    : "Could not get an answer.")}
-                          </p>
-                        ) : null}
-                        {retryable ? (
-                          <button
-                            type="button"
-                            className="text-button simple-retry-button"
-                            disabled={sending}
-                            onClick={() => {
-                              void handleRetry(question.id);
-                            }}
-                          >
-                            Retry
-                          </button>
-                        ) : null}
-                      </>
+            {snapshot.questions.map((question) => (
+              <ChatTurn
+                key={question.id}
+                question={question}
+                active={active}
+                sending={sending}
+                handleRetry={handleRetry}
+              />
+            ))}
+            {queued.length > 0 && (
+              <section className="speech-queue" aria-label="Waiting transcripts">
+                <strong role="status">{queued.length} queued</strong>
+                {queued.map((item, index) => (
+                  <div className="queue-row" key={item.id}>
+                    <span>{index + 1}. {item.text}</span>
+                    {index > 0 && (
+                      <button className="text-button" type="button"
+                        aria-label={`Answer next: ${item.text}`}
+                        onClick={() => void updateSpeechDraft(item.id, true)}>Answer next</button>
                     )}
+                    <button className="text-button" type="button"
+                      aria-label={`Remove: ${item.text}`}
+                      onClick={() => void updateSpeechDraft(item.id)}>Remove</button>
                   </div>
-                </div>
-              );
-            })}
-            {latestDrafts.map((speechDraft) => (
-              <div className="simple-turn" key={speechDraft.id}>
+                ))}
+              </section>
+            )}
+            {latestDrafts.filter((item) => item.held || item.detectedRoute !== "final_transcript").map((item) => (
+              <div className="simple-turn" key={item.id}>
                 <div className="simple-user-message">
-                  <div className="simple-user-text">{speechDraft.text}</div>
-                  <span className="simple-screenshot-note">
-                    {speechDraft.held ? speechDraft.heldReason ?? "Speech needs review" : queued.includes(speechDraft)
-                      ? `Queued ${queued.indexOf(speechDraft) + 1} of ${queued.length}`
-                      : "Unfinished speech"}
-                  </span>
-                  {!queued.includes(speechDraft) ? (
+                  <div className="simple-user-text">{item.text}</div>
+                  {item.detectedRoute === "joining" ? (
+                    <span className="simple-screenshot-note">Listening for more…</span>
+                  ) : (
                     <>
-                      <button type="button" className="text-button" onClick={() => { void useSpeechDraft(speechDraft); }}>Edit</button>
-                      <button type="button" className="text-button" onClick={() => { void discardSpeechDraft(speechDraft.id); }}>Dismiss</button>
+                      <span className="simple-screenshot-note">{item.heldReason ?? "Unfinished speech"}</span>
+                      <button type="button" className="text-button" onClick={() => void useSpeechDraft(item)}>Edit</button>
+                      <button type="button" className="text-button" onClick={() => void updateSpeechDraft(item.id)}>Dismiss</button>
                     </>
-                  ) : null}
+                  )}
                 </div>
               </div>
             ))}

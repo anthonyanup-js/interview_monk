@@ -122,7 +122,7 @@ impl TranscriptionLanguageConfig {
     pub fn deepgram_url(&self) -> String {
         let normalized = self.normalize().unwrap_or_default();
         let base = "wss://api.deepgram.com/v2/listen?model=";
-        let tail = "&encoding=linear16&sample_rate=16000&eot_threshold=0.70&eager_eot_threshold=0.50&eot_timeout_ms=2200";
+        let tail = "&encoding=linear16&sample_rate=16000&eot_threshold=0.70&eot_timeout_ms=1400";
         match normalized.model {
             TranscriptionModel::English => format!("{base}flux-general-en{tail}"),
             TranscriptionModel::Multilingual => {

@@ -86,14 +86,24 @@ The first launch can take a while as Rust downloads and builds dependencies. The
 - **Type a question** in the message box and select **Send** or press Enter. Use Shift+Enter for a new line.
 - **Listen to audio** by choosing **Microphone** or **Speaker**, then selecting **Start listening**. Allow microphone or system audio access if your computer asks. Speaker captures the default system output, which may include sounds from other apps.
 - **Watch the transcript** appear in chat. Every finished transcript, including greetings and statements, goes to your selected model. If an answer is in progress, transcripts wait in the order you spoke them.
+- **Pause briefly if needed.** If a phrase sounds unfinished, such as “the difference between…”, the app briefly waits for the next words and joins them. Complete turns go straight to the queue.
+- **Manage the queue** with **Answer next** to move a waiting question to the front, or **Remove** to skip it. Neither interrupts the current answer.
 - **Cancel answer** or press **Esc** to stop the current reply and move to the next queued transcript.
 - **Send a typed question** while an answer is streaming to stop the previous response and start the new one. The earlier question remains available as context.
+- **Read the timing** below a completed reply. *First text* measures how long the answer took to start. *After speech* estimates the wait since the last spoken word, including transcription and time in the queue.
+- **Copy code** using the Copy button above a code block. Scroll up to read earlier answers and scroll back to the bottom to follow new text.
 - **Use Screenshot** to capture the topmost other window. Review the preview before sending it with your message.
 - Select **Stop listening** to stop audio capture, or **End** to end the session.
 
+## Longer conversations
+
+The app keeps your résumé and job summaries in interview context and sends recent exchanges plus a short recap. If you need an exact detail from much earlier, include it in your follow-up. OpenRouter keeps your chosen model and requests faster routing. Simple questions use shorter instructions. Coding, screenshots and more complex requests keep the detailed instructions.
+
+See the [latency tests](docs/latency.md) for what was measured with live services and what was tested offline.
+
 ## Privacy
 
-Listening sends audio to Deepgram while active. Answer requests send the current message and relevant session context, including résumé and job description summaries, to your selected answer provider. A screenshot is sent when you submit it. Only capture audio or screens you have permission to use.
+Starting a session opens a connection to the selected answer provider without sending a prompt. Listening sends audio to Deepgram while active. Answer requests send the current message and relevant session context, including résumé and job description summaries, to your selected answer provider. A screenshot is sent when you submit it. Only capture audio or screens you have permission to use.
 
 Keys are saved in the operating system's credential storage. Session documents and chat content are held in memory and cleared when the session ends. Anyone using your unlocked OS account may be able to reveal saved keys.
 
@@ -109,7 +119,11 @@ Keys are saved in the operating system's credential storage. Session documents a
 
 ```sh
 npm run build
+node scripts/check-chat.cjs
 cargo check --manifest-path src-tauri/Cargo.toml --locked
 ```
 
 The interface is in `src/`. The desktop app and audio handling are in `src-tauri/`.
+
+
+The optional Windows hardware test plays a sample question and transmits speaker and microphone audio to Deepgram. It sends a fixed sample question to Gemini when it recognizes both keywords. This uses API credits. Normal tests skip it. To run it, set `MONK_TEST_PROFILE` to your own profile digest and provide `MONK_TEST_GEMINI` through your local environment. Run `cargo test --manifest-path src-tauri/Cargo.toml --lib live_audio_test -- --ignored --nocapture`. If your computer suppresses speaker echoes, say “What is the difference between a stack and a queue?” when the microphone test begins.

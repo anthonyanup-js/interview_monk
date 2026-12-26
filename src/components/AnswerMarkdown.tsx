@@ -1,6 +1,26 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
+import hljs from "highlight.js/lib/core";
+import javascript from "highlight.js/lib/languages/javascript";
+import typescript from "highlight.js/lib/languages/typescript";
+import python from "highlight.js/lib/languages/python";
+import java from "highlight.js/lib/languages/java";
+import cpp from "highlight.js/lib/languages/cpp";
+import c from "highlight.js/lib/languages/c";
+import csharp from "highlight.js/lib/languages/csharp";
+import go from "highlight.js/lib/languages/go";
+import rust from "highlight.js/lib/languages/rust";
+import sql from "highlight.js/lib/languages/sql";
+import bash from "highlight.js/lib/languages/bash";
+import json from "highlight.js/lib/languages/json";
+import xml from "highlight.js/lib/languages/xml";
+import css from "highlight.js/lib/languages/css";
+
+for (const [name, grammar] of Object.entries({ javascript, typescript, python, java, cpp, c, csharp, go, rust, sql, bash, json, xml, css })) {
+  hljs.registerLanguage(name, grammar);
+}
+
 interface AnswerMarkdownProps {
   text: string;
   completed: boolean;
@@ -333,6 +353,10 @@ function CodeBlock({
   attemptId,
   onUseCode,
 }: CodeBlockProps) {
+  const highlighted = useMemo(() => {
+    if (!closed || !language || code.length > 32000 || !hljs.getLanguage(language)) return null;
+    return hljs.highlight(code, { language, ignoreIllegals: true }).value;
+  }, [closed, language, code]);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const timerRef = useRef<number | null>(null);
 
@@ -386,7 +410,9 @@ function CodeBlock({
         </div>
       </div>
       <pre className="code-block-pre">
-        <code>{code}</code>
+        {highlighted === null ? <code>{code}</code> : (
+          <code dangerouslySetInnerHTML={{ __html: highlighted }} />
+        )}
       </pre>
     </div>
   );

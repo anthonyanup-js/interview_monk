@@ -2910,7 +2910,7 @@ button {
 }
 
 .simple-user-text {
-  padding: 8px 11px;
+  padding: 6px 10px;
   border-radius: 14px 14px 4px 14px;
   background-color: var(--bg-panel-raised);
   color: var(--color-text);
@@ -3094,3 +3094,36 @@ button {
   overflow-y: auto;
   font-size: 13px;
 }
+
+.speech-queue {
+  max-height: 23vh;
+  overflow-y: auto;
+  border-left: 2px solid var(--color-divider);
+  padding: 4px 12px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+.queue-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 5px;
+}
+.queue-row span {
+  flex: 1 1 160px;
+  color: var(--color-text);
+  overflow-wrap: anywhere;
+}
+.response-timing {
+  display: block;
+  font-size: 11px;
+  margin-top: 6px;
+  color: var(--color-muted);
+}
+.simple-listening-dot { box-shadow: 0 0 0 3px #2e9d6726; }
+.hljs-keyword, .hljs-selector-tag, .hljs-literal { color: #d6a4ff; }
+.hljs-string, .hljs-regexp, .hljs-attr { color: #a5dcab; }
+.hljs-number, .hljs-built_in, .hljs-type { color: #ffca87; }
+.hljs-title, .hljs-name, .hljs-property { color: #93cefa; }
+.hljs-comment { color: #a6acb5; font-style: italic; }

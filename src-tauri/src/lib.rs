@@ -13,6 +13,8 @@ mod documents;
 mod glossary;
 mod interview;
 mod listening;
+#[cfg(all(test, target_os = "windows"))]
+mod live_audio_test;
 mod metrics;
 mod profile;
 mod screenshot;
@@ -204,6 +206,7 @@ pub fn run() {
             commands::start_listening,
             commands::stop_listening,
             commands::edit_speech_draft,
+            commands::prioritize_transcript,
             commands::clear_speech_draft,
             commands::apply_speech_correction,
             commands::set_session_auto_send,

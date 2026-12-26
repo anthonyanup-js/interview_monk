@@ -410,7 +410,9 @@ pub fn select_project(
 #[tauri::command]
 pub fn start_session(app: AppHandle) -> Result<SessionSnapshot, String> {
     let state = app.state::<AppState>();
-    session::start_session(state.inner())
+    let snapshot = session::start_session(state.inner())?;
+    session::warm_answer_connection(app.clone(), &snapshot);
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -758,6 +760,14 @@ pub fn edit_speech_draft(
 ) -> Result<SessionSnapshot, String> {
     let state = app.state::<AppState>();
     listening::edit_speech_draft(state.inner(), session_id, draft_id, text, base_revision)
+}
+
+#[tauri::command]
+pub fn prioritize_transcript(
+    app: AppHandle, session_id: u64, draft_id: String, base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let state = app.state::<AppState>();
+    listening::prioritize_transcript(state.inner(), session_id, draft_id, base_revision)
 }
 
 #[tauri::command]

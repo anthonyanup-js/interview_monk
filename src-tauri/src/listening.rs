@@ -216,6 +216,8 @@ pub struct ListeningState {
     pub drafts: Vec<SpeechDraft>,
     pub next_draft_seq: u64,
     pub last_sequence_id: Option<u64>,
+    joining_connection: Option<u64>,
+    last_final: Option<(f64, String)>,
     pub committed_turns: HashSet<(u64, u64)>,
     pub runtime: Option<Arc<ListeningRuntime>>,
 }
@@ -247,6 +249,8 @@ impl ListeningState {
             drafts: Vec::new(),
             next_draft_seq: 0,
             last_sequence_id: None,
+            joining_connection: None,
+            last_final: None,
             committed_turns: HashSet::new(),
             runtime: None,
         }
@@ -395,7 +399,7 @@ pub(crate) fn add_draft_full(
     let next = session.listening.next_draft_seq.wrapping_add(1).max(1);
     session.listening.next_draft_seq = next;
     let draft_id = format!("S{next}");
-    let suggestions = if detected_route.as_deref() == Some("final_transcript") {
+    let suggestions = if matches!(detected_route.as_deref(), Some("final_transcript" | "joining")) {
         Vec::new()
     } else {
         glossary::suggestions_for(cleaned, &session.glossary)
@@ -475,6 +479,72 @@ fn refresh_draft_suggestions(session: &mut Session, draft_index: usize) {
     session.listening.drafts[draft_index].suggestions = suggestions;
 }
 
+// Delay only high-confidence unfinished English clauses. Other languages
+// and complete turns retain immediate dispatch.
+fn unfinished_clause(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    if text.ends_with(['?', '!']) { return false; }
+    let clean = text.trim_end_matches(['.', ',', '…']);
+    text.ends_with("...") || text.ends_with('…')
+        || matches!(clean, "can you explain" | "could you explain" | "tell me about" | "what is" | "how would you")
+        || matches!(clean.split_whitespace().last(), Some("between" | "versus" | "and" | "or" | "the" | "whether" | "because"))
+}
+
+fn join_fragment(first: &str, next: &str) -> String {
+    let prefix = first.trim_end_matches(['.', '…', ' ']);
+    let next = next.trim();
+    if next.to_lowercase().starts_with(&format!("{} ", prefix.to_lowercase())) {
+        return next.to_owned();
+    }
+    format!("{prefix} {next}")
+}
+
+fn release_fragment(app: AppHandle, session_id: u64, id: String, original: String) {
+    tauri::async_runtime::spawn(async move {
+        // A new live turn may have begun but not yet finalized. Bound the wait.
+        for tick in 0..=24 {
+            tokio::time::sleep(Duration::from_millis(if tick == 0 { 550 } else { 250 })).await;
+            {
+                let state = app.state::<AppState>();
+                let mut store = lock_store(state.inner());
+                let Some(session) = store.active.as_mut().filter(|s| s.id == session_id) else { return };
+                let listening = &mut session.listening;
+                let Some(draft) = listening.drafts.iter_mut().find(|d| d.id == id
+                    && d.text == original && d.detected_route.as_deref() == Some("joining")) else { return };
+                if tick < 24 && listening.live_turn.is_some() && listening.desired { continue; }
+                draft.detected_route = Some("final_transcript".into());
+                listening.touch();
+                bump_revision(session);
+            }
+            emit_session_listening(&app, session_id);
+            automation::dispatch_transcripts(&app, session_id);
+            return;
+        }
+    });
+}
+
+#[cfg(test)]
+mod fragment_tests {
+    use super::*;
+    #[test]
+    fn complete_turns_are_immediate() {
+        for text in ["hello", "What is SQL?", "Explain a queue", "What is AND?"] {
+            assert!(!unfinished_clause(text));
+        }
+    }
+    #[test]
+    fn joins_fragments_and_cumulative_finals() {
+        let mut q = "Can you explain...".to_string();
+        for part in ["the difference between.", "SQL and NoSQL?"] {
+            assert!(unfinished_clause(&q));
+            q = join_fragment(&q, part);
+        }
+        assert_eq!(q, "Can you explain the difference between SQL and NoSQL?");
+        assert!(!unfinished_clause(&q));
+        assert_eq!(join_fragment("What is", "What is SQL?"), "What is SQL?");
+    }
+}
+
 pub fn handle_turn_info(
     app: &AppHandle,
     session_id: u64,
@@ -520,6 +590,20 @@ pub fn handle_turn_info(
                     return;
                 }
                 session.listening.committed_turns.insert(key);
+                // Same audio under a different turn ID is a replay. A deliberate
+                // repeat has a new end timestamp and must still be answered.
+                if let Some(end) = turn.last_word_end_sec.filter(|t| *t > 0.0) {
+                    let signature = (end, turn.transcript.trim().to_lowercase());
+                    if session.listening.last_final.as_ref() == Some(&signature) {
+                        session.listening.live_turn = None;
+                        session.listening.touch();
+                        let update = build_payload(session);
+                        drop(store);
+                        emit_listening(app, update);
+                        return;
+                    }
+                    session.listening.last_final = Some(signature);
+                }
                 metrics::note_turn_info(
                     session,
                     connection_generation,
@@ -570,17 +654,32 @@ pub fn handle_turn_info(
                         && session.listening.desired
                         && session.listening.kind == ListeningStateKind::Listening;
                     if auto_active {
-                        let created = add_draft_full(
-                            session, turn.transcript.as_str(), SpeechDraftOrigin::FinalTurn,
-                            false, session.listening.gap, true, None, None, Vec::new(),
-                            None, None, Some("final_transcript".to_string()),
-                        );
-                        if created.is_some() {
-                            let (finalized_ms, last_word_end_ms) = metrics::speech_timing_for_turn_keys(
-                                session, &[(connection_generation, turn.turn_index)],
+                        let text = turn.transcript.trim();
+                        if !text.is_empty() {
+                            let previous = session.listening.drafts.iter().rposition(|d|
+                                session.listening.joining_connection == Some(connection_generation)
+                                    && d.detected_route.as_deref() == Some("joining") && !d.held);
+                            let merged = previous.map(|i| join_fragment(&session.listening.drafts[i].text, text));
+                            let combined = merged.as_deref().unwrap_or(text);
+                            let joining = unfinished_clause(combined);
+                            let route = if joining { "joining" } else { "final_transcript" };
+                            let created = add_draft_full(
+                                session, combined, SpeechDraftOrigin::FinalTurn,
+                                false, session.listening.gap, true, None, None, Vec::new(),
+                                None, None, Some(route.into()),
                             );
-                            if let Some(draft) = session.listening.drafts.last_mut() {
-                                draft.timing = DraftTiming { finalized_ms, last_word_end_ms };
+                            if let Some(id) = created {
+                                if let Some(i) = previous { session.listening.drafts.remove(i); }
+                                let (finalized_ms, last_word_end_ms) = metrics::speech_timing_for_turn_keys(
+                                    session, &[(connection_generation, turn.turn_index)],
+                                );
+                                if let Some(draft) = session.listening.drafts.last_mut() {
+                                    draft.timing = DraftTiming { finalized_ms, last_word_end_ms };
+                                }
+                                if joining {
+                                    session.listening.joining_connection = Some(connection_generation);
+                                    release_fragment(app.clone(), session_id, id, combined.to_owned());
+                                }
                             }
                         }
                     } else {
@@ -684,6 +783,7 @@ fn begin_connection(
         .max(1);
     session.listening.connection_generation = next;
     session.listening.committed_turns.clear();
+    session.listening.last_final = None;
     session.listening.last_sequence_id = None;
     session.listening.live_turn = None;
     session.listening.audio_level = 0.0;
@@ -1339,6 +1439,21 @@ pub fn edit_speech_draft(
     refresh_draft_suggestions(session, index);
     bump_revision(session);
     session.listening.touch();
+    Ok(session::snapshot_of(session))
+}
+
+pub fn prioritize_transcript(
+    state: &AppState, session_id: u64, draft_id: String, base_revision: u64,
+) -> Result<SessionSnapshot, String> {
+    let mut store = lock_store(state);
+    let session = session_mut(&mut store, session_id, Some(base_revision))?;
+    let drafts = &mut session.listening.drafts;
+    let index = drafts.iter().position(|d| d.id == draft_id && !d.held
+        && d.detected_route.as_deref() == Some("final_transcript"))
+        .ok_or_else(|| "That transcript is no longer waiting.".to_string())?;
+    drafts[..=index].rotate_right(1);
+    session.listening.touch();
+    bump_revision(session);
     Ok(session::snapshot_of(session))
 }
 
