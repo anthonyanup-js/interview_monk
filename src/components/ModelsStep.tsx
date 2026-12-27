@@ -287,6 +287,14 @@ export function ModelsStep({
         </div>
       ) : null}
 
+      {provider === "gemini" && (initialSelectedModelId === "gemini-2.5-flash" ||
+        /^(?:gemini[- ]?)?2\.5(?:[- ]flash)?$/.test(query)) && (
+        <p className="setup-note" role="status">
+          Google deprecated Gemini 2.5 Flash and redirects it to Gemini 3.5 Flash-Lite
+          at the replacement model’s rates. Clear the search to choose another model.
+        </p>
+      )}
+
       {!loading && !error && filtered.length === 0 ? (
         <p className="setup-note">
           {models.length === 0

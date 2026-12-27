@@ -2366,6 +2366,11 @@ pub fn start_session(state: &AppState) -> Result<SessionSnapshot, String> {
             .selected_model
             .clone()
             .ok_or_else(|| "Choose a model before starting a session.".to_string())?;
+        if model.provider == AnswerProvider::Gemini
+            && model.id.eq_ignore_ascii_case(crate::catalog::REDIRECTED_FLASH)
+        {
+            return Err(crate::catalog::FLASH_MIGRATION.to_string());
+        }
         let resume = setup
             .interview
             .resume

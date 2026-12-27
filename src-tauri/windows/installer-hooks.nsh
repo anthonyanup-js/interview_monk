@@ -4,6 +4,8 @@
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File /oname=provision-profiles-windows.ps1 "${PROFILE_SETUP_SCRIPT}"
+  ; Tauri's next File instruction installs the main executable into $OUTDIR.
+  SetOutPath "$INSTDIR"
   Push $0
   ClearErrors
   ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\provision-profiles-windows.ps1"' $0

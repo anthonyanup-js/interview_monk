@@ -56,14 +56,23 @@ for (const selectedSourceId of ["speaker", "microphone"]) {
       }],
     }],
   };
-  const html = renderToStaticMarkup(React.createElement(SessionWorkspace, { initialSnapshot }));
+  const html = renderToStaticMarkup(React.createElement(SessionWorkspace, { initialSnapshot, onSessionEnded: () => {} }));
   for (const label of ["2 queued", "Auto-send on", "0.63 s", "1.20 s", "hljs-string", "Copy"]) {
     assert.ok(html.includes(label), label);
   }
   assert.ok(!html.includes("<script>"));
+  assert.match(html, /<select[^>]+aria-label="Answer model"/);
+  assert.match(html, /class="chat-input-box".*?<textarea[^>]*rows="1".*?aria-label="Screenshot".*?End session.*?aria-label="Audio source".*?aria-label="Cancel answer"/s);
+  assert.ok(!html.includes('aria-label="Send"'));
+  const idle = renderToStaticMarkup(React.createElement(SessionWorkspace, {
+    initialSnapshot: { ...initialSnapshot, activeAttemptId: null }, onSessionEnded: () => {},
+  }));
+  assert.ok(idle.includes("End session"));
+  assert.ok(idle.includes('aria-label="Send"') && !idle.includes('aria-label="Cancel answer"'));
   for (const [label, command, args] of [
     ["Answer next: thanks", "prioritize_transcript", { draftId: "1", baseRevision: 2 }],
     ["Remove: hello", "clear_speech_draft", { draftId: "0", baseRevision: 2 }],
+    ["End session", "end_session", {}],
     ["Cancel answer", "abort_answer", { attemptId: "A9" }],
   ]) {
     const button = buttons.get(label);

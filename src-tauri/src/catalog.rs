@@ -524,6 +524,11 @@ fn gemini_vision_capability(_model_id: &str) -> VisionCapability {
     VisionCapability::Unknown
 }
 
+// Google redirects this ID to a different model and price.
+// https://ai.google.dev/gemini-api/docs/deprecations
+pub(crate) const REDIRECTED_FLASH: &str = "gemini-2.5-flash";
+pub(crate) const FLASH_MIGRATION: &str = "Google deprecated Gemini 2.5 Flash and redirects requests to Gemini 3.5 Flash-Lite. Choose a model explicitly in setup. No replacement was selected.";
+
 fn parse_gemini_model(item: GeminiModel) -> Option<ModelInfo> {
     let raw_name = item.name.trim();
     if raw_name.is_empty() {
@@ -533,7 +538,7 @@ fn parse_gemini_model(item: GeminiModel) -> Option<ModelInfo> {
         .strip_prefix("models/")
         .unwrap_or(raw_name)
         .to_string();
-    if id.is_empty() {
+    if id.is_empty() || id.eq_ignore_ascii_case(REDIRECTED_FLASH) {
         return None;
     }
     if !item
@@ -900,4 +905,25 @@ async fn fetch_gemini(
     }
 
     Ok(models)
+}
+
+#[cfg(test)]
+mod gemini_selection_tests {
+    use super::*;
+
+    #[test]
+    fn exclude_redirected_flash_without_hiding_other_models() {
+        for (id, available) in [
+            ("gemini-2.5-flash", false),
+            ("gemini-2.5-flash-lite", true),
+            ("gemini-3.1-flash-lite", true),
+            ("gemini-3.5-flash-lite", true),
+        ] {
+            let item = serde_json::from_value(serde_json::json!({
+                "name": format!("models/{id}"),
+                "supportedGenerationMethods": ["generateContent"]
+            })).unwrap();
+            assert_eq!(parse_gemini_model(item).is_some(), available, "{id}");
+        }
+    }
 }

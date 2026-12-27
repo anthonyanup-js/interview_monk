@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -6,6 +6,8 @@ import { AnswerMarkdown } from "./AnswerMarkdown";
 import type {
   AnswerChannelEvent,
   AttemptTiming,
+  CatalogResponse,
+  ModelInfo,
   ListeningChangedPayload,
   ListeningSnapshot,
   SendQuestionOutcome,
@@ -197,6 +199,49 @@ export function SessionWorkspace({
     draftRef.current = value;
     setDraft(value);
   }, []);
+
+  const [models, setModels] = useState<ModelInfo[]>([initialSnapshot.model]);
+  const [changingModel, setChangingModel] = useState(false);
+  const modelOptions = useMemo(() => {
+    const names = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const model of models) {
+      if (names.has(model.name)) duplicates.add(model.name);
+      names.add(model.name);
+    }
+    return models.map(model => (
+      <option key={model.id} value={model.id} title={model.id}>
+        {duplicates.has(model.name) ? model.id : model.name || model.id}
+      </option>
+    ));
+  }, [models]);
+
+  useEffect(() => {
+    let disposed = false;
+    const { provider, setupGeneration, credentialRevision } = initialSnapshot;
+    void invoke<CatalogResponse>("discover_models", {
+      provider, refresh: false, operationId: Date.now(),
+    }).then(result => {
+      if (disposed || result.stale || result.provider !== provider ||
+          result.setupGeneration !== setupGeneration ||
+          result.credentialRevision !== credentialRevision) return;
+      if (result.error) {
+        setError(result.error.message);
+      } else if (result.models.length) {
+        setModels(result.models);
+      }
+    }).catch(() => {
+      if (!disposed) setError("Could not load the model list. The current model is still selected.");
+    });
+    return () => { disposed = true; };
+  }, [initialSnapshot]);
+
+  useLayoutEffect(() => {
+    const input = composerRef.current;
+    if (!input) return;
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 112) + "px";
+  }, [draft]);
 
   const fullRevision = useRef(snapshot.revision);
   const applySnapshot = useCallback((next: SessionSnapshot) => {
@@ -476,6 +521,7 @@ export function SessionWorkspace({
   }, []);
 
   const submitQuestion = async () => {
+    if (changingModel) return;
     const current = snapshotRef.current;
     if (sendingRef.current) {
       return;
@@ -559,6 +605,23 @@ export function SessionWorkspace({
       setSending(false);
     }
   }, [handleChannelEvent]);
+
+  const changeModel = async (modelId: string) => {
+    const current = snapshotRef.current;
+    if (changingModel || current.model.id === modelId) return;
+    setChangingModel(true);
+    setError(null);
+    try {
+      const next = await invoke<SessionSnapshot>("set_session_model", {
+        sessionId: current.sessionId, modelId, baseRevision: current.revision,
+      });
+      applySnapshot(next);
+    } catch (caught: unknown) {
+      setError(errorText(caught, "Could not switch models. Please try again."));
+    } finally {
+      setChangingModel(false);
+    }
+  };
 
   const handleSelectSource = async (sourceId: string) => {
     if (sourceBusyRef.current || listeningActive(snapshotRef.current.listening)) {
@@ -772,6 +835,7 @@ export function SessionWorkspace({
 
   const listening = snapshot.listening;
   const isListeningActive = listeningIsActive;
+  const listenLabel = listeningBusy ? "Please wait" : isListeningActive ? "Stop listening" : "Start listening";
   const canListen = listening.deepgramConfigured && !listening.manualMode;
   const active = activeAttemptId(snapshot) !== null;
   const pendingScreenshot = snapshot.screenshot;
@@ -785,73 +849,17 @@ export function SessionWorkspace({
   return (
     <div className="session-shell simple-chat-shell">
       <header className="session-header simple-chat-header">
-        <div className="simple-chat-model" title={snapshot.model.id}>
-          {snapshot.model.name}
-        </div>
-        <div className="simple-chat-header-actions">
-          {canListen && (<>
-            <select
-              className="text-input select-input simple-source-select"
-              aria-label="Audio source"
-              title="Microphone uses the default input. Speaker captures the default system output."
-              value={listening.selectedSourceId === "microphone" ? "microphone" : "speaker"}
-              disabled={isListeningActive || sourceBusy || listeningBusy || ending}
-              onChange={(event) => {
-                const value = event.currentTarget.value;
-                if (value) {
-                  void handleSelectSource(value);
-                }
-              }}
-            >
-              <option value="microphone">Microphone</option>
-              <option value="speaker">Speaker</option>
-            </select>
-            <button
-              type="button"
-              className={`simple-listen-toggle${isListeningActive ? " is-on" : ""}`}
-              aria-pressed={isListeningActive}
-              disabled={ending || listeningBusy || sourceBusy}
-              onClick={() => {
-                void handleToggleListening();
-              }}
-            >
-              {listeningBusy
-                ? "Please wait…"
-                : isListeningActive
-                  ? "Stop listening"
-                  : "Start listening"}
-            </button>
-          </>)}
-          <button
-            type="button"
-            className="secondary-button simple-end-button"
-            disabled={ending}
-            onClick={() => {
-              void handleEndSession();
-            }}
-          >
-            {ending ? "Ending…" : "End"}
-          </button>
-        </div>
+        <select
+          className="text-input select-input simple-chat-model"
+          aria-label="Answer model"
+          title={`Model for the next answer: ${snapshot.model.id}`}
+          value={snapshot.model.id}
+          onChange={event => void changeModel(event.currentTarget.value)}
+          disabled={changingModel || sending || ending || models.length < 2}
+        >
+          {modelOptions}
+        </select>
       </header>
-
-      {isListeningActive ? (
-        <div className="simple-listening-line" role="status">
-          <span className="simple-listening-dot" aria-hidden="true" />
-          <span>
-            {listening.state === "starting"
-              ? "Connecting…"
-              : listening.state === "reconnecting"
-                ? "Reconnecting…"
-                : listening.state === "stopping"
-                  ? "Stopping…"
-                  : "Listening"}
-          </span>
-          {listening.state === "listening" && listening.automation.autoSend && (
-            <span className="simple-automation-status">Auto-send on</span>
-          )}
-        </div>
-      ) : null}
 
       {listening.error ? (
         <div className="simple-inline-error" role="alert">
@@ -990,70 +998,120 @@ export function SessionWorkspace({
           </div>
         ) : null}
 
-        <textarea
-          ref={composerRef}
-          className="text-input composer-input simple-composer-input"
-          value={draft}
-          rows={2}
-          placeholder={active ? "Send a new question to stop this answer…" : "Ask a question…"}
-          aria-label="Message"
-          autoComplete="off"
-          autoCapitalize="off"
-          autoCorrect="off"
-          spellCheck={false}
-          onChange={(event) => updateDraft(event.currentTarget.value)}
-          onPaste={(event) => {
-            event.preventDefault();
-            const text = event.clipboardData.getData("text/plain");
-            if (!text) {
-              return;
-            }
-            const target = event.currentTarget;
-            const start = target.selectionStart;
-            const end = target.selectionEnd;
-            const next = draftRef.current.slice(0, start) + text + draftRef.current.slice(end);
-            updateDraft(next);
-            const cursor = start + text.length;
-            window.requestAnimationFrame(() => {
-              target.selectionStart = cursor;
-              target.selectionEnd = cursor;
-            });
-          }}
-          onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229) {
-              return;
-            }
-            if (event.key === "Enter" && !event.shiftKey) {
+        <div className="chat-input-box">
+          <textarea
+            ref={composerRef}
+            className="text-input composer-input simple-composer-input"
+            value={draft}
+            rows={1}
+            placeholder={active ? "Send to interrupt…" : "Ask a question…"}
+            aria-label="Message"
+            autoComplete="off"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            onChange={(event) => updateDraft(event.currentTarget.value)}
+            onPaste={(event) => {
               event.preventDefault();
-              void submitQuestion();
-            }
-          }}
-        />
-        <div className="composer-footer simple-composer-footer">
-          <div className="composer-actions simple-composer-actions">
-            <button
-              type="button"
-              className="secondary-button simple-screenshot-button"
-              disabled={ending || screenshotBusy || paused}
-              title="Capture the top window (Ctrl/Cmd+Shift+X)"
-              onClick={() => {
-                void startScreenshot();
-              }}
-            >
-              {screenshotBusy ? "Screenshot…" : "Screenshot"}
+              const text = event.clipboardData.getData("text/plain");
+              if (!text) {
+                return;
+              }
+              const target = event.currentTarget;
+              const start = target.selectionStart;
+              const end = target.selectionEnd;
+              const next = draftRef.current.slice(0, start) + text + draftRef.current.slice(end);
+              updateDraft(next);
+              const cursor = start + text.length;
+              window.requestAnimationFrame(() => {
+                target.selectionStart = cursor;
+                target.selectionEnd = cursor;
+              });
+            }}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                return;
+              }
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                void submitQuestion();
+              }
+            }}
+          />
+          <div className="simple-composer-actions">
+            <button type="button" className="composer-icon" aria-label="Screenshot"
+              title="Screenshot (Ctrl/Cmd+Shift+X)"
+              disabled={ending || paused || screenshotBusy} onClick={() => void startScreenshot()}>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 7h3l2-3h6l2 3h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z" />
+                <circle cx="12" cy="13" r="4" />
+              </svg>
             </button>
-            {active ? (
-              <button type="button" className="secondary-button" disabled={aborting} title="Cancel the current answer (Esc)" onClick={handleAbort}>
-                {aborting ? "Canceling…" : "Cancel answer"}
+            <button type="button" className="end-session-button"
+              disabled={ending || paused} onClick={() => void handleEndSession()}>
+              {ending ? "Ending…" : "End session"}
+            </button>
+            {isListeningActive && (
+              <span className="simple-listening-line" role="status">
+                <span className="simple-listening-dot" aria-hidden="true" />
+                {listening.state === "listening"
+                  ? listening.automation.autoSend ? "Auto-send on" : "Listening"
+                  : listening.state === "reconnecting" ? "Reconnecting…" : listening.state === "stopping" ? "Stopping…" : "Connecting…"}
+              </span>
+            )}
+            <span className="composer-spacer" />
+            {canListen && (<>
+              <select
+                className="text-input select-input simple-source-select"
+                aria-label="Audio source"
+                title="Microphone uses the default input. Speaker captures the default system output."
+                value={listening.selectedSourceId === "microphone" ? "microphone" : "speaker"}
+                disabled={isListeningActive || sourceBusy || listeningBusy || ending}
+                onChange={(event) => {
+                  const value = event.currentTarget.value;
+                  if (value) {
+                    void handleSelectSource(value);
+                  }
+                }}
+              >
+                <option value="microphone">Microphone</option>
+                <option value="speaker">Speaker</option>
+              </select>
+              <button
+                type="button"
+                className="composer-icon listen-icon"
+                aria-label={listenLabel}
+                title={listenLabel}
+                aria-pressed={isListeningActive}
+                disabled={ending || listeningBusy || sourceBusy || paused}
+                onClick={() => void handleToggleListening()}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  {listening.selectedSourceId === "microphone" ? (
+                    <>
+                      <rect x="9" y="2" width="6" height="13" rx="3" />
+                      <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3" />
+                    </>
+                  ) : (
+                    <path d="M3 9h4l5-5v16l-5-5H3zM16 8a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14" />
+                  )}
+                </svg>
               </button>
-            ) : null}
+            </>)}
             <button
               type="button"
-              className="primary-button"
-              disabled={sending || screenshotBusy || draft.trim().length === 0 || screenshotBlocksSend}
-              onClick={() => { void submitQuestion(); }}
+              className="composer-icon message-action"
+              aria-label={active ? "Cancel answer" : "Send"}
+              title={active ? "Cancel the current answer (Esc)" : "Send (Enter)"}
+              disabled={ending || paused || (active ? aborting :
+                sending || changingModel || screenshotBusy || !draft.trim() || screenshotBlocksSend)}
+              onClick={() => active ? handleAbort() : void submitQuestion()}
             >
-              {sending ? "Sending…" : "Send"}
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                {active
+                  ? <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none" />
+                  : <path d="M12 20V4m-7 7 7-7 7 7" />}
+              </svg>
             </button>
           </div>
         </div>

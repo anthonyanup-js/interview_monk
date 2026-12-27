@@ -83,17 +83,18 @@ The first launch can take a while as Rust downloads and builds dependencies. The
 
 ## Use the chat
 
-- **Type a question** in the message box and select **Send** or press Enter. Use Shift+Enter for a new line.
-- **Listen to audio** by choosing **Microphone** or **Speaker**, then selecting **Start listening**. Allow microphone or system audio access if your computer asks. Speaker captures the default system output, which may include sounds from other apps.
+- **Change models** with the dropdown at the top of chat. Choose another model from the same provider. The current reply continues, and the next request uses your new choice. Your conversation and queue stay in place.
+- **Type a question** in the message box and select the **up arrow** or press Enter. Use Shift+Enter for a new line.
+- **Listen to audio** by choosing **Microphone** or **Speaker**, then selecting the microphone or speaker icon beside it. Allow microphone or system audio access if your computer asks. Speaker captures the default system output, which may include sounds from other apps.
 - **Watch the transcript** appear in chat. Every finished transcript, including greetings and statements, goes to your selected model. If an answer is in progress, transcripts wait in the order you spoke them.
 - **Pause briefly if needed.** If a phrase sounds unfinished, such as “the difference between…”, the app briefly waits for the next words and joins them. Complete turns go straight to the queue.
 - **Manage the queue** with **Answer next** to move a waiting question to the front, or **Remove** to skip it. Neither interrupts the current answer.
-- **Cancel answer** or press **Esc** to stop the current reply and move to the next queued transcript.
-- **Send a typed question** while an answer is streaming to stop the previous response and start the new one. The earlier question remains available as context.
+- **Select the stop square** in the send button or press **Esc** to stop the current reply and move to the next queued transcript.
+- **Press Enter with a new question** while an answer is streaming to stop the previous response and start the new one. The earlier question remains available as context.
 - **Read the timing** below a completed reply. *First text* measures how long the answer took to start. *After speech* estimates the wait since the last spoken word, including transcription and time in the queue.
 - **Copy code** using the Copy button above a code block. Scroll up to read earlier answers and scroll back to the bottom to follow new text.
-- **Use Screenshot** to capture the topmost other window. Review the preview before sending it with your message.
-- Select **Stop listening** to stop audio capture, or **End** to end the session.
+- **Select the camera button** inside the message box to capture the topmost other window. Review the preview before sending it with your message.
+- Select the microphone or speaker icon again to stop audio capture. Select **End session** beside the camera button to finish.
 
 ## Longer conversations
 
@@ -112,6 +113,7 @@ Keys are saved in the operating system's credential storage. Session documents a
 - **Username storage error** — run the profile setup command above as administrator, then reopen the app normally.
 - **No audio** — check that the correct default microphone or speaker is selected in your computer's sound settings and that the app has permission. System audio capture on macOS requires macOS 14.2 or later.
 - **Listening is disabled** — a Deepgram key is required, and manual-chat sessions do not listen.
+- **Gemini 2.5 Flash** was deprecated by Google. Choose a listed model such as Gemini 3.1 Flash-Lite instead. The app does not automatically switch models.
 - **No answer** — check the selected provider, model, key, internet connection, and any error shown in chat.
 - **PDF text looks blank** — scanned PDFs may need you to paste the text instead.
 

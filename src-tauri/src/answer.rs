@@ -1379,6 +1379,13 @@ where
             openrouter_request(&plan, &transport)
         }
         AnswerProvider::Gemini => {
+            if plan.model.id.eq_ignore_ascii_case(crate::catalog::REDIRECTED_FLASH) {
+                return outcome_failed(
+                    AnswerErrorCode::ModelUnavailable,
+                    Some(crate::catalog::FLASH_MIGRATION.to_string()),
+                    String::new(), None, Instant::now(), None, None,
+                );
+            }
             if !valid_gemini_model_id(plan.model.id.as_str()) {
                 return outcome_failed(
                     AnswerErrorCode::RequestRejected,
