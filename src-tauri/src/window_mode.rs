@@ -18,6 +18,40 @@ pub struct WindowModeInfo {
     pub maximized: bool,
 }
 
+#[cfg(target_os = "windows")]
+pub fn install_mouse_activation(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{MA_NOACTIVATE, WM_MOUSEACTIVATE, WM_NCDESTROY};
+
+    unsafe extern "system" fn on_message(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        _: usize,
+    ) -> LRESULT {
+        // Deliver the click without automatic activation. Editors explicitly
+        // request keyboard focus from pointer.ts once the target is known.
+        if message == WM_MOUSEACTIVATE {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        unsafe {
+            if message == WM_NCDESTROY {
+                let _ = RemoveWindowSubclass(hwnd, Some(on_message), id);
+            }
+            DefSubclassProc(hwnd, message, wparam, lparam)
+        }
+    }
+
+    // Called on the window thread during setup. No borrowed callback data.
+    if !unsafe { SetWindowSubclass(window.hwnd()?, Some(on_message), 1, 0) }.as_bool() {
+        eprintln!("Mouse activation filter unavailable, using normal Windows focus");
+    }
+    Ok(())
+}
+
 pub fn ensure_visible(window: &tauri::WebviewWindow) {
     let minimized = window.is_minimized().unwrap_or(false);
     if !minimized && window.is_visible().unwrap_or(false) {

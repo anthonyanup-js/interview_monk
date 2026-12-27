@@ -4,7 +4,8 @@ export type ShortcutAction =
   | "decrease_alpha"
   | "increase_alpha"
   | "reset_alpha"
-  | "toggle_collapsed";
+  | "toggle_collapsed"
+  | "take_screenshot";
 
 export interface ShortcutInfo {
   action: ShortcutAction;

@@ -86,7 +86,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let builder = WebviewWindowBuilder::from_config(app.handle(), &window_config)?;
     // Show without activation on Windows. Only explicit keyboard input requests focus.
     #[cfg(target_os = "windows")]
-    let builder = builder.focused(false).focusable(false).visible(true);
+    let builder = builder.focused(false).visible(true);
     let window = builder
         .title(product_name.clone())
         .initialization_script(RELOAD_GUARD_SCRIPT)
@@ -108,6 +108,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(target_os = "windows")]
     {
+        window_mode::install_mouse_activation(&window)?;
         let _ = window.with_webview(|webview| unsafe {
             if let Ok(core) = webview.controller().CoreWebView2() {
                 if let Ok(settings) = core.Settings() {

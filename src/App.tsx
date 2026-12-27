@@ -184,6 +184,15 @@ function App() {
       }
       cleanups.push(unlistenShortcuts);
 
+      const unlistenScreenshot = await listen("screenshot-shortcut", () => {
+        if (!disposed) window.dispatchEvent(new Event("screenshot-shortcut"));
+      });
+      if (disposed) {
+        unlistenScreenshot();
+        return;
+      }
+      cleanups.push(unlistenScreenshot);
+
       const unlistenWindowMode = await listen<WindowModeInfo>(
         "window-mode-changed",
         (event) => {
@@ -353,7 +362,9 @@ function App() {
       }
       event.preventDefault();
       event.stopPropagation();
-      if (binding.action === "toggle_collapsed") {
+      if (binding.action === "take_screenshot") {
+        if (!event.repeat) window.dispatchEvent(new Event("screenshot-shortcut"));
+      } else if (binding.action === "toggle_collapsed") {
         void invoke<WindowModeInfo>("toggle_window_collapsed")
           .then((mode) => {
             applyWindowMode(mode);
@@ -689,6 +700,7 @@ function App() {
             <SessionWorkspace
               initialSnapshot={sessionSnapshot}
               shortcutsPanelOpen={panelOpen}
+              screenshotShortcut={shortcuts.find(item => item.action === "take_screenshot")?.display}
               focusSignal={setupFocusSignal}
               onSessionEnded={handleSessionEnded}
               onListeningActivityChange={handleListeningActivityChange}

@@ -23,7 +23,7 @@ pub fn apply_alpha_action(app: &AppHandle, state: &AppState, action: ShortcutAct
             ShortcutAction::DecreaseAlpha => rounded_alpha(*current - ALPHA_STEP),
             ShortcutAction::IncreaseAlpha => rounded_alpha(*current + ALPHA_STEP),
             ShortcutAction::ResetAlpha => DEFAULT_ALPHA,
-            ShortcutAction::ToggleCollapsed => *current,
+            ShortcutAction::ToggleCollapsed | ShortcutAction::TakeScreenshot => *current,
         };
         *current
     };

@@ -18,14 +18,16 @@ pub enum ShortcutAction {
     IncreaseAlpha,
     ResetAlpha,
     ToggleCollapsed,
+    TakeScreenshot,
 }
 
 impl ShortcutAction {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::DecreaseAlpha,
         Self::IncreaseAlpha,
         Self::ResetAlpha,
         Self::ToggleCollapsed,
+        Self::TakeScreenshot,
     ];
 
     pub fn default_accelerator(self) -> &'static str {
@@ -34,6 +36,7 @@ impl ShortcutAction {
             Self::IncreaseAlpha => "CommandOrControl+Shift+ArrowUp",
             Self::ResetAlpha => "CommandOrControl+Shift+0",
             Self::ToggleCollapsed => "CommandOrControl+Shift+C",
+            Self::TakeScreenshot => "CommandOrControl+Shift+X",
         }
     }
 
@@ -43,6 +46,7 @@ impl ShortcutAction {
             Self::IncreaseAlpha => "Increase opacity",
             Self::ResetAlpha => "Reset opacity",
             Self::ToggleCollapsed => "Collapse or restore window",
+            Self::TakeScreenshot => "Take screenshot",
         }
     }
 }
@@ -293,6 +297,9 @@ pub fn handle_global_shortcut(app: &AppHandle, shortcut: &Shortcut, event: Short
             action
         };
         match action {
+            ShortcutAction::TakeScreenshot => {
+                let _ = app.emit("screenshot-shortcut", ());
+            }
             ShortcutAction::ToggleCollapsed => {
                 let _ = crate::window_mode::toggle_collapsed(app, state.inner());
             }

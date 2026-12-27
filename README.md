@@ -1,131 +1,258 @@
 # Interview Monk
 
-Interview Monk is a desktop assistant for practicing interviews. Type a question or let it transcribe audio, and it streams an answer from the AI model you choose. You can add your résumé and the job description to help tailor answers.
+**Practice technical and HR interviews with a desktop assistant that knows your résumé and the job you're applying for.** Type a question, speak it, or play a recorded mock interview. Watch the answer appear as it's written, then ask a follow-up without repeating your background.
+
+[Install on Windows](#install-on-windows) · [First session](#your-first-session) · [Voice and chat](#practice-in-chat) · [Shortcuts](#keyboard-shortcuts) · [Troubleshooting](#troubleshooting) · [Developer guide](#developer-guide)
+
+![Interview Monk answering a stack versus queue question with a Python example and a Copy button](docs/screenshots/chat.png)
+
+Try asking **“Which project on my résumé best matches this role?”** Then ask **“Turn that into a 45-second answer I can say out loud.”** Check the details against your experience before practicing the answer.
 
 ## What you can do
 
-- Practice technical, coding, and HR questions.
-- Type messages or listen through your microphone or computer speakers.
-- See live transcripts in chat. Each finalized transcript is sent automatically.
-- Read answers as they appear.
-- Keep speaking while an answer streams. Finished transcripts wait their turn in chat.
-- Attach a screenshot of the topmost other window for a question.
+| If you want to… | Use… |
+| --- | --- |
+| Rehearse a phone screen | **Microphone** to ask questions out loud in English |
+| Practice with a recorded interview | **Speaker** to transcribe audio playing on your computer |
+| Keep up with quick follow-ups | The **queue** to reorder or remove waiting transcripts while an answer streams |
+| Walk through a coding problem | **Technical** mode, screenshot attachments and copyable code examples |
+| Prepare a career story | **HR** mode with your résumé and the job description |
+| Compare answers | The **model selector** to switch models without starting over |
 
-## Before you start
+## Install on Windows
 
-You need an OpenRouter or Google Gemini API key for answers. For live transcription, you also need a Deepgram API key. You can skip Deepgram if you only want to type.
+1. Get the file ending in **-setup.exe** from the person who shared Interview Monk or check [GitHub Releases](https://github.com/anthonyanup-js/interview_monk/releases) for a Windows installer. If you only see source code, use the [build instructions](#build-a-windows-installer) or ask someone to build the installer for you.
+2. Double-click the installer, approve the Windows administrator prompt if you trust the file, and follow the on-screen steps. The installer includes the WebView2 installer and prepares the local profile folder.
+3. Open **Interview Monk** from the Start menu. You don't need to install any programming tools to use the packaged app.
 
-The AI and transcription services may charge for use. Keep your keys private.
+### What to have ready
 
-## Create a Windows installer (.exe)
+- **Internet access and one answer service.** Choose [Google Gemini](https://aistudio.google.com/apikey) or [OpenRouter](https://openrouter.ai/keys). Sign in to your chosen service, create an API key and copy it. An API key is a private code that lets the app use your account.
+- **Optional voice input.** Create a key in the [Deepgram console](https://console.deepgram.com/) if you want to use your microphone or computer audio. For typing and screenshots, skip this key.
+- **Your résumé and the job description.** Have both ready as text or files. For a first practice run you can use the [sample text below](#6-add-your-résumé-and-job-description).
 
-To make a single installer that you can share with someone using Windows, run this from the project folder on a Windows computer with the developer tools listed below installed.
+> **Costs and privacy**
+>
+> Answer and transcription services may charge for use. Check your account limits before starting. Keep keys private and only use audio, documents and screenshots you have permission to share.
 
-```sh
-npm run package:windows
-```
+## Your first session
 
-You can also double-click **Build Windows Installer.cmd**. It installs the project packages if needed and starts the build.
+The screenshots show the app's actual React interface rendered in Edge using sample data in place of live desktop services. Names, models, answers and timings are examples. Click any screenshot to see it at full size.
 
-After a successful build, look in:
+### 1. Choose a profile
 
-```text
-src-tauri/target/release/bundle/nsis/
-```
+Enter a username and select **Continue**. Use the same name next time to reuse your saved keys. For a new name, **Create profile** asks you to confirm it. Select **Back** to correct a typo or **Continue** to reserve it for your computer account.
 
-Share the file ending in **-setup.exe**. The recipient opens it, approves the Windows administrator prompt, and follows the installer. It includes the WebView2 runtime installer and prepares the shared profile folder automatically. The recipient does not need to install Node.js, Rust, or the project packages.
+| Welcome | Create profile |
+| --- | --- |
+| ![Welcome screen with the username Alex](docs/screenshots/welcome.png) | ![Confirmation before reserving a local profile](docs/screenshots/profile.png) |
 
-The installed app still needs an internet connection and your own API keys for AI answers and transcription. The installer is for the Windows architecture you build it on.
+### 2. Decide whether to use voice
 
-## Run from source
+For the quickest start, select **Skip for manual chat**. You can still type questions and attach screenshots. To practice with audio, paste your Deepgram key, select **Save**, then **Continue**. Listening starts only when you turn it on in chat.
 
-These steps are for running the project from its source folder.
+![Deepgram key entry with the option to skip listening](docs/screenshots/deepgram.png)
 
-1. Install Node.js 22.12 or newer and Rust. On Windows, also install Visual Studio's C++ desktop build tools and Microsoft Edge WebView2 Runtime. On macOS, install the Xcode Command Line Tools.
-2. Open a terminal in the project folder.
-3. Install the project packages.
+### 3. Choose who answers
+
+Choose **Google Gemini** to send questions directly to Google. Choose **OpenRouter** to pick from models offered by different providers. Paste the key from that service and select **Save**, then **Continue**. You only need the key for the service you choose.
+
+| Enter a key | Manage a saved key |
+| --- | --- |
+| ![Answer provider choices and an empty key field](docs/screenshots/provider.png) | ![Saved key hidden with Reveal, Edit and Remove controls](docs/screenshots/saved-key.png) |
+
+**Reveal** shows the saved key. **Edit** replaces it. **Remove** deletes the saved copy from this computer. Avoid revealing keys during screen sharing.
+
+### 4. Pick a model
+
+The model is the AI that writes the answers. Search by name, select a result, then choose **Continue**. If you plan to send screenshots, use the **Vision** filter and choose a model that supports images. **Refresh** checks the provider's list again.
+
+A model can appear in the list even if your account can't use it. OpenRouter requests use the model ID you select. If OpenRouter reports a different model, the app stops that response.
+
+![Model search, vision filter and model details](docs/screenshots/models.png)
+
+### 5. Choose your interview style
+
+- **Technical** covers coding, system design and questions about how you built something. Try “Why did I use Redis for this project?”
+- **HR** covers experience, teamwork and career goals. Try “Tell me about a time I had to explain a technical trade-off.”
+
+The choice guides the answer style. You can ask other kinds of questions in either mode.
+
+![Technical and HR interview choices](docs/screenshots/interview.png)
+
+### 6. Add your résumé and job description
+
+Use **TXT**, **DOCX** or a **PDF with selectable text**. A quick check for a PDF is to try copying one sentence. If you can't, paste a typed version instead. Remove personal details you don't want included in requests.
+
+Choose a file for each box or paste the text. Check both previews, tick both review boxes and select **Review texts & continue**. The job description is sometimes shortened to **JD** in the app.
+
+![Résumé and job description previews with both review boxes selected](docs/screenshots/documents.png)
+
+<details>
+<summary>Copy these two examples for a practice session</summary>
+
+**Résumé**
+
+> Alex Morgan, backend developer. Built a Python API for a delivery team. Added a Redis cache and reduced typical response time from 400 ms to 160 ms.
+
+**Job description**
+
+> Backend engineer. Build Python APIs and improve reliability. Explain performance trade-offs to teammates and own production issues.
+
+Try asking “How would I explain the speed improvement to a nontechnical interviewer?”
+
+</details>
+
+### 7. Review and start
+
+Open the résumé and job description summaries to check what the app will use. **Context fit** tells you whether the model has room for your material and an answer. If space is tight, shorten the documents or choose a model with more room. Review **Data destinations**, make any corrections with the edit buttons, then select **Start session**.
+
+![Setup summary showing the model, document summaries, data destinations and Start session button](docs/screenshots/ready.png)
+
+## Practice in chat
+
+### Type, follow up and switch models
+
+- Type at the bottom. Press **Enter** or click the **up arrow** to send. Use **Shift + Enter** for a new line.
+- Answers appear as they are written. Use **Copy** above a code block to copy the example. Scroll up to read previous answers and return to the bottom to follow new text.
+- The model menu at the top changes the **next** answer within the same provider. The current reply, conversation and queue stay in place.
+- **First text** measures how long an answer took to start. **After speech** estimates the time since the last spoken word, including transcription and waiting in the queue.
+
+### Listen and manage follow-ups
+
+Choose **Microphone** for your voice or **Speaker** for the computer's default audio output. Click the icon next to the menu to start. Allow audio access if prompted. Click it again to stop before switching sources.
+
+> **Auto-send includes greetings and statements.** While listening, every finalized transcript goes to your selected model. Speaker audio can include notifications and other apps. Stop listening before private conversations.
+
+![Active speaker listening with two transcripts waiting and the square cancel button](docs/screenshots/queue.png)
+
+If you pause halfway through a sentence, **Listening for more…** means the app is waiting briefly to join the next words. If an unfinished draft remains, use **Edit** or **Dismiss**.
+
+| Action | What happens |
+| --- | --- |
+| Speak while a reply is streaming | The new transcript waits in line. |
+| **Answer next** | Moves a waiting transcript to the front without interrupting the current reply. |
+| **Remove** | Skips that waiting transcript. |
+| **Esc** or the **stop square** | Cancels the current reply. The next queued transcript can start. |
+| Type a new question and press **Enter** during a reply | Interrupts the reply and sends your new question. The earlier question stays in context. |
+
+### Ask about a screenshot
+
+Bring the window you want to capture to the front. Click the **camera** or press **Ctrl + Shift + X** on Windows. The app captures the topmost other window. Review the thumbnail and use **Retake** or **Remove** if needed. Edit the suggested question and press **Send** when ready. Capturing the image alone doesn't send it to the answer provider.
+
+![Chat with an attached screenshot, preview, Remove and Retake controls](docs/screenshots/screenshot.png)
+
+### Keep the window out of the way
+
+<img src="docs/screenshots/circle.png" width="64" alt="Compact Interview Monk circle with a Stop button">
+
+Choose **Minimize to circle** to shrink the always-on-top window. Drag the circle to move it and click it to restore the window. While listening, **Stop** on the circle stops audio capture. The tray menu also offers listening controls.
+
+Use **End session** beside the camera when you're finished. Save any answers you need first. Ending the session clears the conversation and documents.
+
+## Keyboard shortcuts
+
+Open **Shortcuts** in the title bar. Select **Change**, then press the new key combination. **Restore defaults** resets the list. Changes last for the current session. A **global** shortcut works while another app has focus. If another app has claimed the keys, use the shortcut inside Interview Monk or choose a different combination.
+
+| Action | Windows | macOS |
+| --- | --- | --- |
+| Capture a screenshot | Ctrl + Shift + X | Cmd + Shift + X |
+| Collapse or restore | Ctrl + Shift + C | Cmd + Shift + C |
+| Make the window more transparent | Ctrl + Shift + ↓ | Cmd + Shift + ↓ |
+| Make the window less transparent | Ctrl + Shift + ↑ | Cmd + Shift + ↑ |
+| Reset opacity | Ctrl + Shift + 0 | Cmd + Shift + 0 |
+
+![Shortcuts panel showing all five actions and registration status](docs/screenshots/shortcuts.png)
+
+## What gets saved or shared?
+
+| Information | Where it goes |
+| --- | --- |
+| Profile and keys | The profile stays on this computer. Keys are saved in the operating system's credential storage. Anyone using your unlocked account may be able to reveal them. |
+| Voice | Deepgram receives English audio from the selected source while listening is active. |
+| Chat and documents | The answer provider receives the question, session settings, résumé and job summaries, relevant excerpts and conversation context. OpenRouter can forward requests to the model provider. |
+| Screenshots | The selected answer provider receives the attached image when you send it. |
+
+Long chats use recent exchanges and a short local recap of older messages. Restate exact numbers or wording if they matter. Session content is kept in memory and cleared locally when you end the session. Each external service has its own data retention practices.
+
+## Troubleshooting
+
+| Problem | Try this |
+| --- | --- |
+| I can't see the listening controls | Check that you saved a Deepgram key and didn't choose manual chat. |
+| The wrong sound is being transcribed | Stop listening. Check the computer's default microphone or output device, choose the matching source and restart listening. |
+| The model isn't available | Refresh the model list. Check that your key belongs to the provider you selected and your account has access and any required credits. Choose another listed model if needed. |
+| I can't continue past documents | Check that both boxes contain readable text and both review boxes are ticked. |
+| The screenshot won't send | Choose an image-capable model, wait for the preview and include a question. |
+| A shortcut doesn't work outside the app | Open **Shortcuts** and look for **Global shortcut active**. Reassign any unavailable combination. |
+
+## Developer guide
+
+Interview Monk uses **Tauri 2**, **Rust**, **React**, **TypeScript** and **Vite**. The [React interface](src/) handles setup, chat and keyboard controls. The [Rust backend](src-tauri/src/) handles audio capture, transcription, requests, credentials and session state. See the [latency measurements](docs/latency.md) for live and offline test coverage.
+
+### Run from source
+
+1. Install Git, Node.js 22.12 or newer with npm, and Rust. On Windows, install Visual Studio Build Tools with **Desktop development with C++** and the Microsoft Edge WebView2 Runtime. On macOS, install Xcode Command Line Tools.
+2. Clone the repository and install the versions in the lockfile.
 
    ```sh
-   npm install
+   git clone https://github.com/anthonyanup-js/interview_monk.git
+   cd interview_monk
+   npm ci
    ```
 
-4. Set up the shared profile folder once. This needs administrator permission. Use the command for your computer.
+3. Prepare the shared profile folder once. Run the command for your system from the repository root.
 
-   **Windows** — open PowerShell as administrator.
+   **Windows PowerShell as administrator**
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\scripts\provision-profiles-windows.ps1
    ```
 
-   **macOS** — open Terminal.
+   **macOS Terminal**
 
    ```sh
    sudo sh ./scripts/provision-profiles-macos.sh
    ```
 
-5. Return to a normal, non-administrator terminal in the project folder and start the app.
+4. Return to a normal terminal in the repository folder and launch the desktop app. The first Rust build can take several minutes.
 
    ```sh
    npm run tauri dev
    ```
 
-The first launch can take a while as Rust downloads and builds dependencies. The app opens in a desktop window.
+### Build a Windows installer
 
-## Set up a session
+On a Windows development machine with the tools above, double-click **Build Windows Installer.cmd**. It installs missing project packages and builds the installer. Alternatively, after running `npm ci`, run the following command.
 
-1. Enter a username on the Welcome screen.
-2. Save your Deepgram key for listening, or choose **Skip for manual chat** to type only.
-3. Choose **OpenRouter** or **Google Gemini** for answers and save that provider's key.
-4. Choose the model you want to use. For OpenRouter, the app requests that model ID and stops a response if OpenRouter reports a different model.
-5. Choose **Technical** or **HR**.
-6. Paste your résumé and job description, or choose a TXT, text-based PDF, or DOCX file for each. Review both previews and confirm them.
-7. Review the setup summary and select **Start session**.
+```sh
+npm run package:windows
+```
 
-## Use the chat
+Find the **-setup.exe** in `src-tauri/target/release/bundle/nsis/`. Share that file with users of the matching Windows architecture. They supply their own API keys.
 
-- **Change models** with the dropdown at the top of chat. Choose another model from the same provider. The current reply continues, and the next request uses your new choice. Your conversation and queue stay in place.
-- **Type a question** in the message box and select the **up arrow** or press Enter. Use Shift+Enter for a new line.
-- **Listen to audio** by choosing **Microphone** or **Speaker**, then selecting the microphone or speaker icon beside it. Allow microphone or system audio access if your computer asks. Speaker captures the default system output, which may include sounds from other apps.
-- **Watch the transcript** appear in chat. Every finished transcript, including greetings and statements, goes to your selected model. If an answer is in progress, transcripts wait in the order you spoke them.
-- **Pause briefly if needed.** If a phrase sounds unfinished, such as “the difference between…”, the app briefly waits for the next words and joins them. Complete turns go straight to the queue.
-- **Manage the queue** with **Answer next** to move a waiting question to the front, or **Remove** to skip it. Neither interrupts the current answer.
-- **Select the stop square** in the send button or press **Esc** to stop the current reply and move to the next queued transcript.
-- **Press Enter with a new question** while an answer is streaming to stop the previous response and start the new one. The earlier question remains available as context.
-- **Read the timing** below a completed reply. *First text* measures how long the answer took to start. *After speech* estimates the wait since the last spoken word, including transcription and time in the queue.
-- **Copy code** using the Copy button above a code block. Scroll up to read earlier answers and scroll back to the bottom to follow new text.
-- **Select the camera button** inside the message box to capture the topmost other window. Review the preview before sending it with your message.
-- Select the microphone or speaker icon again to stop audio capture. Select **End session** beside the camera button to finish.
-
-## Longer conversations
-
-The app keeps your résumé and job summaries in interview context and sends recent exchanges plus a short recap. If you need an exact detail from much earlier, include it in your follow-up. OpenRouter keeps your chosen model and requests faster routing. Simple questions use shorter instructions. Coding, screenshots and more complex requests keep the detailed instructions.
-
-See the [latency tests](docs/latency.md) for what was measured with live services and what was tested offline.
-
-## Privacy
-
-Starting a session opens a connection to the selected answer provider without sending a prompt. Listening sends audio to Deepgram while active. Answer requests send the current message and relevant session context, including résumé and job description summaries, to your selected answer provider. A screenshot is sent when you submit it. Only capture audio or screens you have permission to use.
-
-Keys are saved in the operating system's credential storage. Session documents and chat content are held in memory and cleared when the session ends. Anyone using your unlocked OS account may be able to reveal saved keys.
-
-## Troubleshooting
-
-- **Username storage error** — run the profile setup command above as administrator, then reopen the app normally.
-- **No audio** — check that the correct default microphone or speaker is selected in your computer's sound settings and that the app has permission. System audio capture on macOS requires macOS 14.2 or later.
-- **Listening is disabled** — a Deepgram key is required, and manual-chat sessions do not listen.
-- **Gemini 2.5 Flash** was deprecated by Google. Choose a listed model such as Gemini 3.1 Flash-Lite instead. The app does not automatically switch models.
-- **No answer** — check the selected provider, model, key, internet connection, and any error shown in chat.
-- **PDF text looks blank** — scanned PDFs may need you to paste the text instead.
-
-## For developers
+### Test a change
 
 ```sh
 npm run build
 node scripts/check-chat.cjs
 cargo check --manifest-path src-tauri/Cargo.toml --locked
+cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
 ```
 
-The interface is in `src/`. The desktop app and audio handling are in `src-tauri/`.
+<details>
+<summary>Optional live Windows audio test — uses external services and may cost credits</summary>
 
+The test plays a question and sends speaker and microphone audio to Deepgram. When it recognizes both keywords, it sends a fixed question to Gemini. Use a private test environment. Set `MONK_TEST_PROFILE` to your profile digest and supply `MONK_TEST_GEMINI` through your local environment. Keep secrets out of source control.
 
-The optional Windows hardware test plays a sample question and transmits speaker and microphone audio to Deepgram. It sends a fixed sample question to Gemini when it recognizes both keywords. This uses API credits. Normal tests skip it. To run it, set `MONK_TEST_PROFILE` to your own profile digest and provide `MONK_TEST_GEMINI` through your local environment. Run `cargo test --manifest-path src-tauri/Cargo.toml --lib live_audio_test -- --ignored --nocapture`. If your computer suppresses speaker echoes, say “What is the difference between a stack and a queue?” when the microphone test begins.
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --lib live_audio_test -- --ignored --nocapture
+```
+
+If echo cancellation blocks the laptop's own playback, read “What is the difference between a stack and a queue?” when the microphone test begins.
+
+</details>
+
+### Contribute
+
+When reporting a bug, include your operating system, the screen you were on, the steps to reproduce it and the expected result. Remove keys, personal documents and private transcripts from logs and screenshots. For a UI change, include a screenshot with sample data and list the checks you ran.

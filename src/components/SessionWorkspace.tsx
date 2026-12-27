@@ -23,6 +23,7 @@ const DEFAULT_SCREENSHOT_PROMPT =
 interface SessionWorkspaceProps {
   initialSnapshot: SessionSnapshot;
   shortcutsPanelOpen: boolean;
+  screenshotShortcut?: string;
   focusSignal: number;
   onSessionEnded: () => void;
   onListeningActivityChange?: (sessionId: number, active: boolean) => void;
@@ -166,6 +167,7 @@ const ChatTurn = memo(function ChatTurn({
 export function SessionWorkspace({
   initialSnapshot,
   shortcutsPanelOpen,
+  screenshotShortcut,
   focusSignal,
   onSessionEnded,
   onListeningActivityChange,
@@ -801,22 +803,11 @@ export function SessionWorkspace({
   }, [applySnapshot]);
 
   useEffect(() => {
+    const capture = () => {
+      if (!shortcutsPanelOpen && !ending && !sending) void startScreenshot();
+    };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (shortcutsPanelOpen) {
-        return;
-      }
-      if (
-        (event.ctrlKey || event.metaKey) &&
-        event.shiftKey &&
-        !event.altKey &&
-        event.code === "KeyX"
-      ) {
-        if (!event.repeat) {
-          event.preventDefault();
-          if (!pausedRef.current) {
-            void startScreenshot();
-          }
-        }
         return;
       }
       if (
@@ -830,8 +821,12 @@ export function SessionWorkspace({
       }
     };
     window.addEventListener("keydown", handleKeyDown, true);
-    return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [handleAbort, shortcutsPanelOpen, startScreenshot]);
+    window.addEventListener("screenshot-shortcut", capture);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("screenshot-shortcut", capture);
+    };
+  }, [ending, sending, handleAbort, shortcutsPanelOpen, startScreenshot]);
 
   const listening = snapshot.listening;
   const isListeningActive = listeningIsActive;
@@ -1040,7 +1035,7 @@ export function SessionWorkspace({
           />
           <div className="simple-composer-actions">
             <button type="button" className="composer-icon" aria-label="Screenshot"
-              title="Screenshot (Ctrl/Cmd+Shift+X)"
+              title={screenshotShortcut ? `Screenshot (${screenshotShortcut})` : "Screenshot"}
               disabled={ending || paused || screenshotBusy} onClick={() => void startScreenshot()}>
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M4 7h3l2-3h6l2 3h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z" />

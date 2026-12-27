@@ -82,3 +82,49 @@ for (const selectedSourceId of ["speaker", "microphone"]) {
   }
   console.log(selectedSourceId + " chat rendering and button dispatch passed");
 }
+
+// A WebView2 document may report focus before its host owns keyboard input.
+async function checkTypingFocus() {
+  const source = fs.readFileSync("src/lib/pointer.ts", "utf8");
+  const js = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const handlers = {};
+  const requests = [];
+  const doc = {
+    hasFocus: () => true,
+    addEventListener: (key, handler) => { handlers[key] = handler; },
+  };
+  const api = {
+    getCurrentWindow: () => ({ setFocus: async () => requests.push("window") }),
+    getCurrentWebview: () => ({ setFocus: async () => requests.push("webview") }),
+  };
+  class Element {
+    constructor(editable) { this.editable = editable; }
+    isConnected = true;
+    closest(selector) { return selector.includes("textarea") && this.editable ? this : null; }
+    matches(selector) { return selector.includes("textarea:read-write") && this.editable; }
+    focus() { requests.push("editor"); }
+  }
+  const out = {};
+  new Function("require", "exports", "navigator", "document", "Element", js)(
+    () => api, out, { platform: "Win32" }, doc, Element,
+  );
+  out.installPointerFocus();
+  const press = target => handlers.pointerdown({ target, button: 0 });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const editor = new Element(true);
+  const button = new Element(false);
+  press(button);
+  await settle();
+  assert.deepEqual(requests, []);
+  press(editor);
+  await settle();
+  assert.deepEqual(requests.splice(0), ["window", "webview", "editor"]);
+  press(editor);
+  press(button);
+  await settle();
+  assert.deepEqual(requests, ["window"], "Do not refocus a stale text field");
+  console.log("Windows typing focus routing passed");
+}
+checkTypingFocus().catch(error => { console.error(error); process.exitCode = 1; });
