@@ -1,27 +1,29 @@
-# Interview Monk
+# Interview Monk — Real-time AI interview assistant
 
-**Practice technical and HR interviews with a desktop assistant that knows your résumé and the job you're applying for.** Type a question, speak it, or play a recorded mock interview. Watch the answer appear as it's written, then ask a follow-up without repeating your background.
+**Interview Monk helps you answer technical and HR questions during live interviews.** It transcribes speech in English and displays suggested answers as your chosen AI model writes them. Each answer draws on your résumé, the job description and the conversation so far.
 
 > **Screen-share protection on Windows**
 >
 > Keep Interview Monk visible on your desktop while compatible screen-sharing and recording tools leave it out of the picture. The app requests this automatically at startup. [Check what viewers can see](#screen-share-protection) before you share.
 
-[Install on Windows](#install-on-windows) · [First session](#your-first-session) · [Voice and chat](#practice-in-chat) · [Shortcuts](#keyboard-shortcuts) · [Troubleshooting](#troubleshooting) · [Developer guide](#developer-guide)
+[Install on Windows](#install-on-windows) · [First session](#your-first-session) · [During the interview](#during-the-interview) · [Shortcuts](#keyboard-shortcuts) · [Troubleshooting](#troubleshooting) · [Developer guide](#developer-guide)
 
 ![Interview Monk answering a stack versus queue question with a Python example and a Copy button](docs/screenshots/chat.png)
 
-Try asking **“Which project on my résumé best matches this role?”** Then ask **“Turn that into a 45-second answer I can say out loud.”** Check the details against your experience before practicing the answer.
+**On a live call**, select **Speaker** and click the speaker icon to start listening. When the interviewer asks “Why did you use a cache?”, the transcript appears in chat and the suggested answer starts streaming. If they follow up with “How did you measure the improvement?”, that question waits in the queue until the first answer finishes.
+
+Use Interview Monk where AI assistance is permitted. Get permission before transcribing other people or sharing interview content with a provider.
 
 ## What you can do
 
 | If you want to… | Use… |
 | --- | --- |
-| Keep your practice notes out of a shared screen | [Automatic capture exclusion](#screen-share-protection) on supported Windows systems |
-| Rehearse a phone screen | **Microphone** to ask questions out loud in English |
-| Practice with a recorded interview | **Speaker** to transcribe audio playing on your computer |
+| Keep your interview notes out of a shared screen | [Automatic capture exclusion](#screen-share-protection) on supported Windows systems |
+| Follow a live interview call | **Speaker** to transcribe the interviewer through your computer’s default audio output |
+| Speak a question instead of typing | **Microphone** to transcribe your voice |
 | Keep up with quick follow-ups | The **queue** to reorder or remove waiting transcripts while an answer streams |
 | Walk through a coding problem | **Technical** mode, screenshot attachments and copyable code examples |
-| Prepare a career story | **HR** mode with your résumé and the job description |
+| Answer a question about your experience | **HR** mode with your résumé and the job description |
 | Compare answers | The **model selector** to switch models without starting over |
 
 ## Screen-share protection
@@ -46,7 +48,7 @@ On **Windows 10 version 2004 or later, including Windows 11**, Interview Monk as
 
 - **Internet access and one answer service.** Choose [Google Gemini](https://aistudio.google.com/apikey) or [OpenRouter](https://openrouter.ai/keys). Sign in to your chosen service, create an API key and copy it. An API key is a private code that lets the app use your account.
 - **Optional voice input.** Create a key in the [Deepgram console](https://console.deepgram.com/) if you want to use your microphone or computer audio. For typing and screenshots, skip this key.
-- **Your résumé and the job description.** Have both ready as text or files. For a first practice run you can use the [sample text below](#6-add-your-résumé-and-job-description).
+- **Your résumé and the job description.** Have both ready as text or files. To check your setup before the call, use the [sample text below](#6-add-your-résumé-and-job-description).
 
 > **Costs and privacy**
 >
@@ -66,7 +68,7 @@ Enter a username and select **Continue**. Use the same name next time to reuse y
 
 ### 2. Decide whether to use voice
 
-For the quickest start, select **Skip for manual chat**. You can still type questions and attach screenshots. To practice with audio, paste your Deepgram key, select **Save**, then **Continue**. Listening starts only when you turn it on in chat.
+For the quickest start, select **Skip for manual chat**. You can still type questions and attach screenshots. To enable live transcription, paste your Deepgram key, select **Save**, then **Continue**. Listening starts only when you turn it on in chat.
 
 ![Deepgram key entry with the option to skip listening](docs/screenshots/deepgram.png)
 
@@ -90,8 +92,8 @@ A model can appear in the list even if your account can't use it. OpenRouter req
 
 ### 5. Choose your interview style
 
-- **Technical** covers coding, system design and questions about how you built something. Try “Why did I use Redis for this project?”
-- **HR** covers experience, teamwork and career goals. Try “Tell me about a time I had to explain a technical trade-off.”
+- **Technical** covers coding, system design and questions like “Why did you use Redis for this project?”
+- **HR** covers experience, teamwork and career goals. An interviewer might ask “Tell me about a time you had to explain a technical trade-off.”
 
 The choice guides the answer style. You can ask other kinds of questions in either mode.
 
@@ -106,7 +108,7 @@ Choose a file for each box or paste the text. Check both previews, tick both rev
 ![Résumé and job description previews with both review boxes selected](docs/screenshots/documents.png)
 
 <details>
-<summary>Copy these two examples for a practice session</summary>
+<summary>Use these sample documents to check your setup</summary>
 
 **Résumé**
 
@@ -116,7 +118,7 @@ Choose a file for each box or paste the text. Check both previews, tick both rev
 
 > Backend engineer. Build Python APIs and improve reliability. Explain performance trade-offs to teammates and own production issues.
 
-Try asking “How would I explain the speed improvement to a nontechnical interviewer?”
+To check that the app is using the résumé, ask “How much faster did the API get?” The sample figures show a 60% reduction in response time.
 
 </details>
 
@@ -126,7 +128,7 @@ Open the résumé and job description summaries to check what the app will use. 
 
 ![Setup summary showing the model, document summaries, data destinations and Start session button](docs/screenshots/ready.png)
 
-## Practice in chat
+## During the interview
 
 ### Type, follow up and switch models
 
@@ -147,7 +149,7 @@ If you pause halfway through a sentence, **Listening for more…** means the app
 
 | Action | What happens |
 | --- | --- |
-| Speak while a reply is streaming | The new transcript waits in line. |
+| A new transcript arrives while a reply is streaming | The new transcript waits in line. |
 | **Answer next** | Moves a waiting transcript to the front without interrupting the current reply. |
 | **Remove** | Skips that waiting transcript. |
 | **Esc** or the **stop square** | Cancels the current reply. The next queued transcript can start. |
