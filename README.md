@@ -2,6 +2,10 @@
 
 **Practice technical and HR interviews with a desktop assistant that knows your résumé and the job you're applying for.** Type a question, speak it, or play a recorded mock interview. Watch the answer appear as it's written, then ask a follow-up without repeating your background.
 
+> **Screen-share protection on Windows**
+>
+> Keep Interview Monk visible on your desktop while compatible screen-sharing and recording tools leave it out of the picture. The app requests this automatically at startup. [Check what viewers can see](#screen-share-protection) before you share.
+
 [Install on Windows](#install-on-windows) · [First session](#your-first-session) · [Voice and chat](#practice-in-chat) · [Shortcuts](#keyboard-shortcuts) · [Troubleshooting](#troubleshooting) · [Developer guide](#developer-guide)
 
 ![Interview Monk answering a stack versus queue question with a Python example and a Copy button](docs/screenshots/chat.png)
@@ -12,12 +16,25 @@ Try asking **“Which project on my résumé best matches this role?”** Then a
 
 | If you want to… | Use… |
 | --- | --- |
+| Keep your practice notes out of a shared screen | [Automatic capture exclusion](#screen-share-protection) on supported Windows systems |
 | Rehearse a phone screen | **Microphone** to ask questions out loud in English |
 | Practice with a recorded interview | **Speaker** to transcribe audio playing on your computer |
 | Keep up with quick follow-ups | The **queue** to reorder or remove waiting transcripts while an answer streams |
 | Walk through a coding problem | **Technical** mode, screenshot attachments and copyable code examples |
 | Prepare a career story | **HR** mode with your résumé and the job description |
 | Compare answers | The **model selector** to switch models without starting over |
+
+## Screen-share protection
+
+On **Windows 10 version 2004 or later, including Windows 11**, Interview Monk asks Windows to exclude its window from screen captures. You can still see the app on your own desktop. Check the bottom-left corner of the app for the result.
+
+| Status | What it means |
+| --- | --- |
+| **Exclusion requested** | Windows accepted the setting. Some sharing tools may still show the window. |
+| **Capture protection unavailable** | The setting could not be applied. Assume viewers can see the window. |
+| **May appear in screen shares** | On macOS, Interview Monk does not request capture exclusion. |
+
+**Before sharing**, start a private test call and check the shared view from a second device. Use the same sharing tool and mode you plan to use. If you need to keep notes private, share only the specific window you want others to see. Lowering opacity alone does not hide the app from viewers.
 
 ## Install on Windows
 
