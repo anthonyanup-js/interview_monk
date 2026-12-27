@@ -404,7 +404,7 @@ export function SessionWorkspace({
   }, [listeningIsActive, onListeningActivityChange, snapshot.sessionId]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => composerRef.current?.focus(), 0);
+    const timer = window.setTimeout(() => document.hasFocus() && composerRef.current?.focus(), 0);
     return () => window.clearTimeout(timer);
   }, [focusSignal]);
 
@@ -729,7 +729,7 @@ export function SessionWorkspace({
           ? `${speechDraft.text}\n${draftRef.current}`
           : speechDraft.text;
       updateDraft(combined);
-      window.setTimeout(() => composerRef.current?.focus(), 0);
+      window.setTimeout(() => document.hasFocus() && composerRef.current?.focus(), 0);
     } catch (caught: unknown) {
       setError(errorText(caught, "The speech draft could not be moved."));
     }
@@ -1146,7 +1146,7 @@ export function SessionWorkspace({
                 }
                 pausedRef.current = false;
                 setPaused(false);
-                window.setTimeout(() => composerRef.current?.focus(), 0);
+                window.setTimeout(() => document.hasFocus() && composerRef.current?.focus(), 0);
               }}
             >
               Resume

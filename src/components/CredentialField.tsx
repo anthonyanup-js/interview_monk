@@ -164,7 +164,7 @@ export const CredentialField = forwardRef<CredentialFieldHandle, CredentialField
           return saveCurrent();
         },
         clear: () => clearAllTemporary(),
-        focus: () => inputRef.current?.focus(),
+        focus: () => document.hasFocus() && inputRef.current?.focus(),
       }),
       [clearAllTemporary, editing, revealed, saveCurrent, saved],
     );
@@ -242,7 +242,7 @@ export const CredentialField = forwardRef<CredentialFieldHandle, CredentialField
       setRevealed(false);
       setEditing(true);
       setError(null);
-      window.setTimeout(() => inputRef.current?.focus(), 0);
+      window.setTimeout(() => document.hasFocus() && inputRef.current?.focus(), 0);
     };
 
     const handleContainerBlur = (event: ReactFocusEvent<HTMLDivElement>) => {
@@ -290,7 +290,7 @@ export const CredentialField = forwardRef<CredentialFieldHandle, CredentialField
             autoCapitalize="off"
             autoCorrect="off"
             spellCheck={false}
-            autoFocus={!saved || initialEditing}
+            autoFocus={document.hasFocus() && (!saved || initialEditing)}
             aria-label={label}
           />
           <div className="credential-actions">

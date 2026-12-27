@@ -257,7 +257,7 @@ function App() {
     }
     const timer = window.setTimeout(() => {
       if (collapsed) {
-        circleButtonRef.current?.focus();
+        if (document.hasFocus()) circleButtonRef.current?.focus();
       } else {
         setSetupFocusSignal((value) => value + 1);
       }
@@ -268,7 +268,7 @@ function App() {
   useEffect(() => {
     if (collapsed) {
       maskAllSecrets();
-      circleButtonRef.current?.focus();
+      if (document.hasFocus()) circleButtonRef.current?.focus();
     } else if (previousCollapsedRef.current) {
       setSetupFocusSignal((value) => value + 1);
     }
@@ -396,7 +396,7 @@ function App() {
       setFeedback(null);
       setPanelOpen(false);
       if (restoreFocus) {
-        shortcutsButtonRef.current?.focus();
+        if (document.hasFocus()) shortcutsButtonRef.current?.focus();
       }
     },
     [resumeShortcuts],

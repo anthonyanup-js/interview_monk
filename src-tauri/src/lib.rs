@@ -83,7 +83,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         })?;
     let app_handle = app.handle().clone();
 
-    let window = WebviewWindowBuilder::from_config(app.handle(), &window_config)?
+    let builder = WebviewWindowBuilder::from_config(app.handle(), &window_config)?;
+    // Show without activation on Windows. Only explicit keyboard input requests focus.
+    #[cfg(target_os = "windows")]
+    let builder = builder.focused(false).focusable(false).visible(true);
+    let window = builder
         .title(product_name.clone())
         .initialization_script(RELOAD_GUARD_SCRIPT)
         .on_navigation(|url| {
@@ -138,9 +142,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let _ = window.set_always_on_top(true);
-    window.show()?;
-    window.set_focus()?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window.set_always_on_top(true);
+        window.show()?;
+        window.set_focus()?;
+    }
     Ok(())
 }
 

@@ -18,6 +18,26 @@ pub struct WindowModeInfo {
     pub maximized: bool,
 }
 
+pub fn ensure_visible(window: &tauri::WebviewWindow) {
+    let minimized = window.is_minimized().unwrap_or(false);
+    if !minimized && window.is_visible().unwrap_or(false) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOWNOACTIVATE};
+        // The standard restore operation also activates the window.
+        unsafe {
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        }
+        return;
+    }
+    if minimized {
+        let _ = window.unminimize();
+    }
+    let _ = window.show();
+}
+
 pub fn current_info(app: &AppHandle, state: &AppState) -> WindowModeInfo {
     let collapsed = state
         .window_mode
@@ -65,8 +85,7 @@ pub fn set_collapsed(app: &AppHandle, state: &AppState, collapsed: bool) -> Wind
     }
 
     if collapsed {
-        let _ = window.unminimize();
-        let _ = window.show();
+        ensure_visible(&window);
         let saved_maximized = window.is_maximized().unwrap_or(false);
         if saved_maximized {
             let _ = window.unmaximize();
@@ -129,8 +148,7 @@ pub fn set_collapsed(app: &AppHandle, state: &AppState, collapsed: bool) -> Wind
         if let Some(position) = saved_position {
             let _ = window.set_position(position);
         }
-        let _ = window.unminimize();
-        let _ = window.show();
+        ensure_visible(&window);
         if saved_maximized {
             let _ = window.maximize();
         }

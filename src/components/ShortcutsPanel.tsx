@@ -41,7 +41,7 @@ export function ShortcutsPanel({
   const closeButtonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    closeButtonRef.current?.focus();
+    if (document.hasFocus()) closeButtonRef.current?.focus();
   }, []);
 
   return (
@@ -94,6 +94,7 @@ export function ShortcutsPanel({
                 <button
                   type="button"
                   className="text-button"
+                  data-keyboard-input
                   aria-label={
                     isRecording ? `Cancel changing ${item.label}` : `Change ${item.label} shortcut`
                   }

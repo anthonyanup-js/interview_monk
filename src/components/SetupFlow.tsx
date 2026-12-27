@@ -309,6 +309,7 @@ export function SetupFlow({ focusSignal, onSessionStarted }: SetupFlowProps) {
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
+      if (!document.hasFocus()) return;
       switch (step) {
         case "username":
           usernameInputRef.current?.focus();

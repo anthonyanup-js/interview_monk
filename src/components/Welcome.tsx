@@ -42,7 +42,7 @@ export function Welcome({
           autoCapitalize="off"
           autoCorrect="off"
           spellCheck={false}
-          autoFocus
+          autoFocus={document.hasFocus()}
           disabled={submitting}
           aria-invalid={error ? true : undefined}
         />

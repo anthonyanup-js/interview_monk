@@ -10,9 +10,9 @@ static STOP_LISTENING_ITEM: OnceLock<Mutex<Option<MenuItem<Wry>>>> = OnceLock::n
 
 pub fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
+        crate::window_mode::ensure_visible(&window);
         let _ = window.set_always_on_top(true);
+        #[cfg(not(target_os = "windows"))]
         let _ = window.set_focus();
     }
 }

@@ -3169,3 +3169,12 @@ body:has(.simple-chat-shell) .titlebar {
 .hljs-number, .hljs-built_in, .hljs-type { color: #ffca87; }
 .hljs-title, .hljs-name, .hljs-property { color: #93cefa; }
 .hljs-comment { color: #a6acb5; font-style: italic; }
+
+/* Keep the arrow over chat, text fields and controls, including their icons. */
+#root, #root *, #root *::before, #root *::after {
+  cursor: default !important;
+}
+
+input, textarea, [contenteditable="true"] {
+  caret-animation: manual;
+}

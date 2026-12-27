@@ -171,7 +171,7 @@ export function ModelsStep({
   const handleChooseAnother = () => {
     if (models.length > 0) {
       setError(null);
-      searchRef.current?.focus();
+      if (document.hasFocus()) searchRef.current?.focus();
     } else {
       onBack();
     }
@@ -237,7 +237,7 @@ export function ModelsStep({
             autoCapitalize="off"
             autoCorrect="off"
             spellCheck={false}
-            autoFocus
+            autoFocus={document.hasFocus()}
           />
         </label>
         <label className="field-label model-filter-label" htmlFor="vision-filter">
