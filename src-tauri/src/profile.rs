@@ -233,12 +233,14 @@ fn is_link_error(_error: &std::io::Error) -> bool {
 pub fn reservations_directory(app_id: &str) -> Result<PathBuf, ReservationError> {
     use std::ffi::c_void;
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{
-        SHGetKnownFolderPath, FOLDERID_ProgramData, KF_FLAG_DEFAULT,
-    };
+    #[cfg(feature = "portable")]
+    use windows::Win32::UI::Shell::FOLDERID_LocalAppData as profile_root;
+    #[cfg(not(feature = "portable"))]
+    use windows::Win32::UI::Shell::FOLDERID_ProgramData as profile_root;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
     let raw = match unsafe {
-        SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None)
+        SHGetKnownFolderPath(&profile_root, KF_FLAG_DEFAULT, None)
     } {
         Ok(path) => path,
         Err(_) => return Err(ReservationError::Unavailable),
@@ -247,8 +249,12 @@ pub fn reservations_directory(app_id: &str) -> Result<PathBuf, ReservationError>
     unsafe {
         CoTaskMemFree(Some(raw.0 as *const c_void));
     }
-    let program_data = PathBuf::from(text.map_err(|_| ReservationError::Unavailable)?);
-    Ok(program_data.join(app_id).join("profiles"))
+    let base = PathBuf::from(text.map_err(|_| ReservationError::Unavailable)?);
+    let directory = base.join(app_id).join("profiles");
+    // The one-click build uses per-user storage without machine-wide provisioning.
+    #[cfg(feature = "portable")]
+    fs::create_dir_all(&directory).map_err(|_| ReservationError::Unavailable)?;
+    Ok(directory)
 }
 
 #[cfg(target_os = "macos")]
@@ -443,4 +449,46 @@ fn file_owned_by_current_user(file: &File) -> Result<bool, ReservationError> {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn file_owned_by_current_user(_file: &File) -> Result<bool, ReservationError> {
     Err(ReservationError::Unavailable)
+}
+
+#[cfg(all(test, windows, feature = "portable"))]
+mod portable_tests {
+    use super::*;
+    use crate::vault::{self, CredentialService};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn first_run_creates_profile_and_reads_empty_vault_without_provisioning() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let app = format!("interview-monk-test-{}-{nonce}", std::process::id());
+        let user = normalize_username("Demo User").unwrap();
+        let directory = reservations_directory(&app).unwrap();
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        assert_eq!(directory, local.join(&app).join("profiles"));
+        assert_eq!(
+            lookup_reservation(&app, &user.digest),
+            Ok(ReservationLookup::NotReserved)
+        );
+        assert_eq!(
+            reserve_profile_name(&app, &user.digest),
+            Ok(ReservationLookup::OwnedByCurrentUser)
+        );
+        assert_eq!(
+            lookup_reservation(&app, &user.digest),
+            Ok(ReservationLookup::OwnedByCurrentUser)
+        );
+        for service in [
+            CredentialService::Gemini,
+            CredentialService::OpenRouter,
+            CredentialService::Deepgram,
+        ] {
+            assert_eq!(vault::has_secret(&app, &user.digest, service), Ok(false));
+        }
+        fs::remove_file(directory.join(&user.digest)).unwrap();
+        fs::remove_dir(&directory).unwrap();
+        fs::remove_dir(local.join(app)).unwrap();
+    }
 }

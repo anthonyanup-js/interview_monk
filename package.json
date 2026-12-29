@@ -1,14 +1,14 @@
 {
   "name": "interview_monk",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "package:windows": "tauri build --bundles nsis"
+    "package:oneclick": "tauri build --no-bundle --features portable && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-one-click.ps1"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

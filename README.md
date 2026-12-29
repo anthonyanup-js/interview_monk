@@ -1,12 +1,14 @@
 # Interview Monk — Real-time AI interview assistant
 
+[**Download Interview Monk 1.0.0 for Windows x64**](https://github.com/anthonyanup-js/interview_monk/releases/download/v1.0.0/Interview-Monk-Windows-x64.exe) · [Release notes and SHA-256 checksum](https://github.com/anthonyanup-js/interview_monk/releases/tag/v1.0.0)
+
 **Interview Monk helps you answer technical and HR questions during live interviews.** It transcribes speech in English and displays suggested answers as your chosen AI model writes them. Each answer draws on your résumé, the job description and the conversation so far.
 
 > **Screen-share protection on Windows**
 >
 > Keep Interview Monk visible on your desktop while compatible screen-sharing and recording tools leave it out of the picture. The app requests this automatically at startup. [Check what viewers can see](#screen-share-protection) before you share.
 
-[Install on Windows](#install-on-windows) · [First session](#your-first-session) · [During the interview](#during-the-interview) · [Shortcuts](#keyboard-shortcuts) · [Troubleshooting](#troubleshooting) · [Developer guide](#developer-guide)
+[Run on Windows](#run-on-windows) · [First session](#your-first-session) · [During the interview](#during-the-interview) · [Shortcuts](#keyboard-shortcuts) · [Troubleshooting](#troubleshooting) · [Developer guide](#developer-guide)
 
 ![Interview Monk answering a stack versus queue question with a Python example and a Copy button](docs/screenshots/chat.png)
 
@@ -38,11 +40,15 @@ On **Windows 10 version 2004 or later, including Windows 11**, Interview Monk as
 
 **Before sharing**, start a private test call and check the shared view from a second device. Use the same sharing tool and mode you plan to use. If you need to keep notes private, share only the specific window you want others to see. Lowering opacity alone does not hide the app from viewers.
 
-## Install on Windows
+## Run on Windows
 
-1. Get the file ending in **-setup.exe** from the person who shared Interview Monk or check [GitHub Releases](https://github.com/anthonyanup-js/interview_monk/releases) for a Windows installer. If you only see source code, use the [build instructions](#build-a-windows-installer) or ask someone to build the installer for you.
-2. Double-click the installer, approve the Windows administrator prompt if you trust the file, and follow the on-screen steps. The installer includes the WebView2 installer and prepares the local profile folder.
-3. Open **Interview Monk** from the Start menu. You don't need to install any programming tools to use the packaged app.
+**For Windows 10 or 11 on an x64 PC, copy just `Interview-Monk-Windows-x64.exe` and double-click it.** Get the prebuilt file from the person sharing the app or check [GitHub Releases](https://github.com/anthonyanup-js/interview_monk/releases). A source-code ZIP does not include the EXE.
+
+- The launcher opens the app without a setup wizard. It includes the Microsoft WebView2 offline installer and runs it automatically if needed. The first launch may take a little longer.
+- If you see a request for Rust, Cargo or Node.js, check the filename. **Build Windows Installer.cmd** [creates the EXE](#build-the-one-click-exe) on a developer’s computer. On the receiving PC, open **Interview-Monk-Windows-x64.exe** directly.
+- The launcher saves the app under `%LOCALAPPDATA%\Interview Monk\OneClick` and uses a profile folder for your Windows account. Profiles and API keys do not travel with the EXE. Enter your keys on the new PC.
+
+The release is for **64-bit Intel and AMD** computers. Windows on ARM, 32-bit Windows and Windows S mode are not supported. Windows must allow apps to run from your local app folder. This release is unsigned, so Windows may warn about the publisher. Verify the download against the SHA-256 checksum on the release page and follow your organization’s software rules.
 
 ### What to have ready
 
@@ -240,15 +246,28 @@ Interview Monk uses **Tauri 2**, **Rust**, **React**, **TypeScript** and **Vite*
    npm run tauri dev
    ```
 
-### Build a Windows installer
+### Build the one-click EXE
 
-On a Windows development machine with the tools above, double-click **Build Windows Installer.cmd**. It installs missing project packages and builds the installer. Alternatively, after running `npm ci`, run the following command.
+On a Windows x64 development PC with Node.js, Rust and the C++ build tools listed above, double-click **Build Windows Installer.cmd** in the project folder. You can skip the shared profile setup when you only want to build the EXE.
+
+1. The script installs missing project packages and compiles the app. On the first build it downloads the NSIS packaging tools and Microsoft's offline WebView2 installer. Keep the build PC online.
+2. Wait for **Ready to share**. The first build can take several minutes. Later builds reuse the downloaded tools.
+3. Open the **artifacts** folder and copy **Interview-Monk-Windows-x64.exe** to the other PC. That's the only file you need to share.
+
+If you prefer a terminal, run these commands from the project folder. After the first build, you can skip `npm ci` unless the project dependencies change.
 
 ```sh
-npm run package:windows
+npm ci
+npm run package:oneclick
 ```
 
-Find the **-setup.exe** in `src-tauri/target/release/bundle/nsis/`. Share that file with users of the matching Windows architecture. They supply their own API keys.
+The launcher includes the compiled desktop app, frontend and offline runtime installer. The smaller executable in the Rust build folder does not include the offline runtime installer.
+
+To test startup, close Interview Monk and run the following in PowerShell. The test launches a copy from an empty folder with only Windows directories on its search path. It checks the app and WebView2 processes and leaves the app open. To test the missing-runtime path, run this on a fresh Windows test machine without WebView2. The launcher will install the runtime there.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-one-click.ps1
+```
 
 ### Test a change
 
@@ -256,7 +275,7 @@ Find the **-setup.exe** in `src-tauri/target/release/bundle/nsis/`. Share that f
 npm run build
 node scripts/check-chat.cjs
 cargo check --manifest-path src-tauri/Cargo.toml --locked
-cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+cargo test --manifest-path src-tauri/Cargo.toml --locked --features portable --lib
 ```
 
 <details>

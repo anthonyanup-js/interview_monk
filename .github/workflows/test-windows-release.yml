@@ -1,0 +1,43 @@
+name: Test Windows release
+on:
+  workflow_dispatch:
+    inputs:
+      asset_id:
+        description: GitHub release asset ID for the one-click EXE
+        required: true
+        type: string
+      sha256:
+        description: SHA-256 of the locally tested EXE
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  launch:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Download and verify the release candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ inputs.asset_id }}
+          EXPECTED: ${{ inputs.sha256 }}
+        run: |
+          if ($env:ASSET_ID -notmatch '^[0-9]+$' -or $env:EXPECTED -notmatch '^[a-fA-F0-9]{64}$') {
+            throw 'Invalid asset ID or checksum.'
+          }
+          $url = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/assets/$env:ASSET_ID"
+          curl.exe -fsSL --retry 3 -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/octet-stream" "$url" -o "$env:RUNNER_TEMP\Monk.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed.' }
+          $actual = (Get-FileHash "$env:RUNNER_TEMP\Monk.exe" -Algorithm SHA256).Hash
+          if ($actual -ne $env:EXPECTED) { throw 'Downloaded file failed verification.' }
+          Write-Host "Verified SHA-256 $actual"
+      - name: Launch from an empty folder without development tools on PATH
+        shell: powershell
+        run: .\scripts\test-one-click.ps1 -Exe "$env:RUNNER_TEMP\Monk.exe"
